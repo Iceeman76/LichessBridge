@@ -23,6 +23,7 @@ public sealed class ConsoleStatusDisplay : IStatusDisplay, IDisposable
     private static readonly Color AccentColor = new(214, 158, 46);
     private readonly ConsoleOutputPolicy outputPolicy;
     private readonly IAnsiConsole console;
+    private readonly NetworkStatus? networkStatus;
     private readonly GameStatusFormatter gameFormatter = new();
     private readonly CancellationTokenSource stopping = new();
     private readonly CoalescingRenderSignal renderSignal = new();
@@ -39,10 +40,11 @@ public sealed class ConsoleStatusDisplay : IStatusDisplay, IDisposable
     private volatile ResignationRequestResult resignationResult;
     private volatile IReadOnlyList<DashboardLogEntry> logEntries = [];
 
-    public ConsoleStatusDisplay(ConsoleOutputPolicy outputPolicy, IAnsiConsole? console = null)
+    public ConsoleStatusDisplay(ConsoleOutputPolicy outputPolicy, IAnsiConsole? console = null, NetworkStatus? networkStatus = null)
     {
         this.outputPolicy = outputPolicy;
         this.console = console ?? AnsiConsole.Console;
+        this.networkStatus = networkStatus;
         clockTimer = new Timer(UpdateClocks, null, TimeSpan.FromSeconds(1), TimeSpan.FromSeconds(1));
         renderTask = Task.Run(() => this.console.Profile.Capabilities.Interactive ? RenderLiveAsync(stopping.Token) : RenderRedirectedAsync(stopping.Token));
     }
@@ -252,7 +254,7 @@ public sealed class ConsoleStatusDisplay : IStatusDisplay, IDisposable
 
     private Panel CreateLogPanel()
     {
-        const int reservedRows = 32;
+        var reservedRows = networkStatus is null ? 32 : 33;
         var panelHeight = Math.Max(3, console.Profile.Height - reservedRows);
         var maximumEntries = panelHeight - 2;
         var messageWidth = Math.Max(20, console.Profile.Width - LogTimestampWidth - LogLevelWidth - LogCategoryWidth - LogLayoutOverhead);
@@ -318,6 +320,11 @@ public sealed class ConsoleStatusDisplay : IStatusDisplay, IDisposable
         table.AddColumn(new TableColumn(string.Empty).NoWrap());
         table.AddColumn(new TableColumn(string.Empty).RightAligned().NoWrap());
         table.AddRow(new Markup($"[bold #d69e2e]{Markup.Escape(currentStatus)}[/]"), new Text(actions));
+
+        if (networkStatus is not null)
+        {
+            table.AddRow(new Text(Truncate(networkStatus.GetDisplayText(), Math.Max(1, console.Profile.Width - 8))), new Text(string.Empty));
+        }
 
         return new Panel(table)
         {
@@ -505,7 +512,7 @@ public sealed class ConsoleStatusDisplay : IStatusDisplay, IDisposable
 
     private void UpdateClocks(object? state)
     {
-        if (gameState is null)
+        if (gameState is null && networkStatus is null)
         {
             return;
         }

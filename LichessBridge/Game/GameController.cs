@@ -33,7 +33,7 @@ public enum ResignationRequestResult
     Failed
 }
 
-public sealed class GameController(ILichessClient lichess, IChessEngineFactory engineFactory, IOptions<GamesOptions> gamesOptions, IOptions<ChatOptions> chatOptions, IStatusDisplay statusDisplay, ILogger<GameController> logger) : IGameController
+public sealed class GameController(ILichessClient lichess, IChessEngineFactory engineFactory, IOptions<GamesOptions> gamesOptions, IOptions<ChatOptions> chatOptions, IStatusDisplay statusDisplay, ILogger<GameController> logger, NetworkStatus? networkStatus = null) : IGameController
 {
     private const int MaximumEngineRestarts = 3;
     private readonly ConcurrentDictionary<string, CancellationTokenSource> finishSignals = new(StringComparer.OrdinalIgnoreCase);
@@ -383,6 +383,7 @@ public sealed class GameController(ILichessClient lichess, IChessEngineFactory e
 
         foreach (var measurement in session.ClockTracker.Observe(gameState))
         {
+            networkStatus?.RecordClockCost(measurement.ConsumedMilliseconds);
             logger.LogDebug("ServerClock GameId={GameId} Ply={Ply} Move={Move} CorrelationId={CorrelationId} UpdateUtc={UpdateUtc:O} ObservedPly={ObservedPly} ServerConsumedMs={ServerConsumedMs} BeforeMs={BeforeMs} AfterMs={AfterMs} IncrementMs={IncrementMs} WhiteMs={WhiteMs} BlackMs={BlackMs} WhiteIncrementMs={WhiteIncrementMs} BlackIncrementMs={BlackIncrementMs}", gameId, measurement.Ply, measurement.Move, measurement.CorrelationId, streamEvent.ReceivedUtc, measurement.ObservedPly, measurement.ConsumedMilliseconds, measurement.BeforeMilliseconds, measurement.AfterMilliseconds, measurement.IncrementMilliseconds, gameState.WhiteTimeMilliseconds, gameState.BlackTimeMilliseconds, gameState.WhiteIncrementMilliseconds ?? session.Game.IncrementSeconds * 1000, gameState.BlackIncrementMilliseconds ?? session.Game.IncrementSeconds * 1000);
         }
 

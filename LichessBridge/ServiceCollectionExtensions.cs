@@ -63,6 +63,7 @@ public static class ServiceCollectionExtensions
             client.Timeout = Timeout.InfiniteTimeSpan;
         });
         services.TryAddSingleton(TimeProvider.System);
+        services.AddSingleton<NetworkStatus>();
         services.AddOptions<EngineLoggingOptions>()
             .Bind(configuration.GetSection(EngineLoggingOptions.SectionName))
             .ValidateDataAnnotations()
@@ -79,6 +80,7 @@ public static class ServiceCollectionExtensions
         services.AddSingleton<IQuitController, QuitController>();
         services.AddSingleton<IAutoChallengeController>(serviceProvider => new AutoChallengeController(serviceProvider.GetRequiredService<Microsoft.Extensions.Options.IOptions<AutoBotChallengeOptions>>().Value.Enabled));
         services.AddHostedService<EngineStartupValidator>();
+        services.AddHostedService<NetworkMonitor>();
         services.AddHostedService<LichessBridgeService>();
 
         return services;

@@ -70,6 +70,12 @@ Within an active search, each engine search-status notification queues its own a
 
 `GameController` passes coordinate history to the display without preparing SAN. The renderer formats the latest snapshot only when it is allowed to render, so quiet mode also skips this SAN work. The renderer owns its cached position and catches up with any skipped updates after resuming. Disabled Debug diagnostics return before joining command strings or calculating summary fields.
 
+With Debug logging enabled for `DotNetLab.LichessBridge.Lichess.LichessClient`, each move submission also writes an `HttpTransportTiming` entry correlated with `MoveTiming` by game, ply, correlation ID, and HTTP attempt. `PoolQueueMs` measures the .NET HTTP connection-pool wait; the existing `HttpQueueMs` measures only the bridge's mutation lock and rate-limit wait. `ConnectionId` identifies connection reuse. `DnsMs`, `ConnectMs`, and `TlsMs` report observed connection setup. `NaN` means no completed measurement was observed, including when an existing connection is reused.
+
+`ResponseHeadersMs` measures time until response headers have been received. `AfterRequestHeadersMs` measures the interval from sending request headers to receiving response headers, including network and remote processing. It does not isolate Lichess server execution time. Pool wait can include connection setup, so these fields must not be added together. `TotalMs` also includes response-body buffering. Transport diagnostics use an allowlist of timing and connection fields and do not log credentials or headers. The listener is shared across requests; timings are scoped to each asynchronous request and emitted only for move submissions. `NaN` timings indicate unavailable measurements rather than a measured zero delay.
+
+The console status panel shows ICMP ping, `Clock cost`, the most recent move's HTTP duration, and its HTTP connection-pool wait, with separate measurement ages. `Clock cost` uses the correlated `ServerConsumedMs` measurement from the game stream: clock before the move plus increment minus clock after the move. It includes engine thinking and the clock impact of submitting the move; it is not the HTTP round-trip time. Missing or ambiguous clock updates show unavailable, and negative clock adjustments are preserved. A background service pings the configured `Lichess:BaseUri` host immediately and every 15 seconds, with a two-second timeout and cancellation on shutdown. It makes no extra HTTP requests. ICMP failures appear as unavailable or timeout and do not stop the bridge; ping to the public host does not measure move processing on the Lichess server. Move HTTP and clock-cost measurements update even without Debug logging. The status refreshes while idle and respects console quiet mode during time trouble.
+
 The most important setting is `Engine:Path`, which must point to an engine executable supporting the selected protocol. Parent directories for the PGN, log, and automatic-challenge state files are created when needed.
 
 ## Starting the bridge
@@ -169,6 +175,8 @@ LichessBridge rotates between the enabled profiles when looking for opponents. E
 | `MinRating` | Optional profile-specific minimum rating. Overrides the top-level value when set. |
 | `MaxRating` | Optional profile-specific maximum rating. Overrides the top-level value when set. |
 | `MaxRatingDifference` | Optional profile-specific maximum rating difference. Overrides the top-level value when set. |
+
+The bridge tracks HTTP 429 cooldowns separately for each API operation. A cooldown for creating outgoing challenges does not delay accepting incoming challenges, opening game streams, or submitting moves. An operation that receives HTTP 429 still observes its own cooldown, including the server's `Retry-After` value.
 
 When several bots are eligible, the bridge prefers an opponent whose relevant rating is closest to your bot's rating. If your bot has no rating for the profile's time control or variant, the maximum rating difference is skipped and an eligible opponent is selected randomly. Minimum and maximum opponent rating limits still apply, and opponents without a rating are excluded when those limits are configured. Bots on cooldown or covered by a remembered decline restriction are skipped automatically.
 

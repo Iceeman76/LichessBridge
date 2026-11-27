@@ -156,8 +156,16 @@ public sealed class LichessBridgeService(ILichessClient lichess, IChallengeFilte
                 }
                 catch (LichessRateLimitException exception)
                 {
-                    logger.LogInformation("Challenge could not be answered because API calls are paused until {RetryAt} [ChallengeId: {ChallengeId}]", exception.RetryAt, received.Challenge.Id);
-                    statusDisplay.Show("API calls paused by Lichess; waiting for challenges...");
+                    if (exception.IsServerResponse)
+                    {
+                        logger.LogInformation("Challenge response was sent but Lichess returned HTTP 429; this API endpoint is paused until {RetryAt} [ChallengeId: {ChallengeId}]", StatusFormatter.FormatDateTime(exception.RetryAt), received.Challenge.Id);
+                    }
+                    else
+                    {
+                        logger.LogInformation("Challenge response was blocked locally before sending an HTTP request; this API endpoint is paused until {RetryAt} [ChallengeId: {ChallengeId}]", StatusFormatter.FormatDateTime(exception.RetryAt), received.Challenge.Id);
+                    }
+
+                    statusDisplay.Show("Challenge responses paused by Lichess; waiting for events...");
                 }
 
                 break;
@@ -329,7 +337,7 @@ public sealed class LichessBridgeService(ILichessClient lichess, IChallengeFilte
                     _autoChallengeRetryAt = exception.RetryAt;
                 }
 
-                logger.LogInformation("Automatic challenges paused until {RetryAt}; bot is available for incoming events", exception.RetryAt);
+                logger.LogInformation("Automatic challenges paused until {RetryAt}; acceptance of eligible incoming challenges will still be attempted", StatusFormatter.FormatDateTime(exception.RetryAt));
                 ShowAutoChallengeCountdown();
             }
             catch (Exception exception)

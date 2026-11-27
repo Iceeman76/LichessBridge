@@ -69,10 +69,11 @@ public sealed class MoveTimingTests
         using var http = new HttpClient(handler);
         var client = new LichessClient(http, Options.Create(new LichessOptions { BaseUri = new Uri("https://test.invalid"), Token = "never-log-this-token" }), NullLogger<LichessClient>.Instance);
         var logger = new TimingLogger(() => handler.MoveResponseReturned);
+        var network = new NetworkStatus(TimeProvider.System);
         var directory = Path.Combine(Path.GetTempPath(), $"LichessBridge-timing-{Guid.NewGuid():N}");
         var options = new EngineOptions { Path = process.ExecutablePath, Protocol = protocol, Ponder = ponder, SearchStatusPollMilliseconds = 60_000 };
         using var engineLogs = LoggerFactory.Create(builder => builder.SetMinimumLevel(LogLevel.Information));
-        var controller = new GameController(client, new ChessEngineFactory(Options.Create(options), engineLogs), Options.Create(new GamesOptions { PgnPath = Path.Combine(directory, "game.pgn") }), Options.Create(new ChatOptions()), new NullStatusDisplay(), logger);
+        var controller = new GameController(client, new ChessEngineFactory(Options.Create(options), engineLogs), Options.Create(new GamesOptions { PgnPath = Path.Combine(directory, "game.pgn") }), Options.Create(new ChatOptions()), new NullStatusDisplay(), logger, network);
         using var cancellation = new CancellationTokenSource(TimeSpan.FromSeconds(15));
         try
         {
@@ -89,6 +90,7 @@ public sealed class MoveTimingTests
                 Assert.That(summary.Properties["Move"]?.ToString(), Is.EqualTo("g1f3"));
                 Assert.That(summary.Properties["CorrelationId"], Is.EqualTo(clock.Properties["CorrelationId"]));
                 Assert.That(clock.Properties["ServerConsumedMs"], Is.EqualTo(50));
+                Assert.That(network.ClockCost!.Milliseconds, Is.EqualTo(clock.Properties["ServerConsumedMs"]));
                 Assert.That(summary.Properties["HttpMs"], Is.GreaterThanOrEqualTo(15d));
                 Assert.That(summary.Properties["StdoutToGetMoveMs"], Is.GreaterThanOrEqualTo(0d));
                 Assert.That(stages.Sum(stage => (double)summary.Properties[stage]!), Is.EqualTo((double)summary.Properties["LocalTotalMs"]!).Within(0.001));

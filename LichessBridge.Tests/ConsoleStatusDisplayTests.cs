@@ -13,6 +13,26 @@ namespace DotNetLab.LichessBridge.Tests;
 public sealed class ConsoleStatusDisplayTests
 {
     [Test]
+    public async Task RefreshesNetworkMeasurementsWhileIdleAndDisplaysThemAsText()
+    {
+        var time = new Microsoft.Extensions.Time.Testing.FakeTimeProvider();
+        var network = new NetworkStatus(time);
+        var policy = new ConsoleOutputPolicy(Options.Create(new ConsoleOutputOptions { ConsoleQuietBelowMilliseconds = 0 }), time);
+        using var output = new RecordingWriter();
+        using var display = new ConsoleStatusDisplay(policy, CreateConsole(output), network);
+        display.Show("Waiting for challenges...");
+        await WaitForOutputAsync(output, "Ping: measuring...");
+        network.RecordPing(new PingResult(7, "success"));
+        network.RecordHttp(133, 0, 200);
+        network.RecordClockCost(50);
+        await WaitForOutputAsync(output, "Ping: 7 ms");
+        await WaitForOutputAsync(output, "Move HTTP: 133 ms");
+        await WaitForOutputAsync(output, "Clock cost: 50 ms");
+        time.Advance(TimeSpan.FromSeconds(20));
+        await WaitForOutputAsync(output, "20s ago");
+    }
+
+    [Test]
     public async Task ColorsEngineFreeTextByEventIdentityWithoutRecoloringOrdinaryLogsOrWarnings()
     {
         var policy = new ConsoleOutputPolicy(Options.Create(new ConsoleOutputOptions { ConsoleQuietBelowMilliseconds = 0 }), TimeProvider.System);

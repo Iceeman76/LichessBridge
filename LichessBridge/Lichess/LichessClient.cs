@@ -7,20 +7,19 @@ using System.Threading.Channels;
 using DotNetLab.LichessBridge.Configuration;
 using DotNetLab.LichessBridge.Diagnostics;
 using DotNetLab.LichessBridge.Domain;
+using DotNetLab.LichessBridge.Status;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 
 namespace DotNetLab.LichessBridge.Lichess;
 
-public sealed class LichessClient(HttpClient httpClient, IOptions<LichessOptions> options, ILogger<LichessClient> logger, TimeProvider? timeProvider = null) : ILichessClient
+public sealed class LichessClient(HttpClient httpClient, IOptions<LichessOptions> options, ILogger<LichessClient> logger, TimeProvider? timeProvider = null, NetworkStatus? networkStatus = null) : ILichessClient
 {
     private readonly LichessOptions _options = options.Value;
     private readonly TimeProvider _timeProvider = timeProvider ?? TimeProvider.System;
     private readonly SemaphoreSlim _mutationLock = new(1, 1);
     private readonly Lock _rateLimitLock = new();
-    private DateTimeOffset _rateLimitedUntil = DateTimeOffset.MinValue;
-    private int _consecutiveRateLimits;
-    private string? _rateLimitPath;
+    private readonly Dictionary<string, RateLimitState> _rateLimits = new(StringComparer.Ordinal);
 
     public async Task<LichessAccount> GetAccountAsync(CancellationToken cancellationToken)
     {
@@ -133,11 +132,11 @@ public sealed class LichessClient(HttpClient httpClient, IOptions<LichessOptions
     {
         if (failOnRateLimit)
         {
-            ThrowIfRateLimited();
+            ThrowIfRateLimited(path);
         }
         else
         {
-            await WaitForRateLimitAsync(cancellationToken);
+            await WaitForRateLimitAsync(path, cancellationToken);
         }
 
         using var request = CreateRequest(HttpMethod.Get, path);
@@ -205,11 +204,11 @@ public sealed class LichessClient(HttpClient httpClient, IOptions<LichessOptions
 
             if (failOnRateLimit)
             {
-                ThrowIfRateLimited();
+                ThrowIfRateLimited(path);
             }
             else
             {
-                await WaitForRateLimitAsync(cancellationToken);
+                await WaitForRateLimitAsync(path, cancellationToken);
             }
 
             await _mutationLock.WaitAsync(cancellationToken);
@@ -223,9 +222,9 @@ public sealed class LichessClient(HttpClient httpClient, IOptions<LichessOptions
             {
                 if (failOnRateLimit)
                 {
-                    ThrowIfRateLimited();
+                    ThrowIfRateLimited(path);
                 }
-                else if (GetRateLimitDelay() > TimeSpan.Zero)
+                else if (GetRateLimitDelay(path) > TimeSpan.Zero)
                 {
                     continue;
                 }
@@ -268,6 +267,8 @@ public sealed class LichessClient(HttpClient httpClient, IOptions<LichessOptions
     {
         var started = Stopwatch.GetTimestamp();
         var timing = MoveTiming.Current;
+        using var transportTiming = timing is not null && (logger.IsEnabled(LogLevel.Debug) || networkStatus is not null) ? HttpTransportTiming.Start() : null;
+        HttpResponseMessage? response = null;
 
         if (timing is not null)
         {
@@ -276,24 +277,34 @@ public sealed class LichessClient(HttpClient httpClient, IOptions<LichessOptions
 
         try
         {
-            return await httpClient.SendAsync(request, cancellationToken);
+            response = await httpClient.SendAsync(request, cancellationToken);
+
+            return response;
         }
         finally
         {
             if (timing is not null)
             {
-                timing.HttpMilliseconds += Stopwatch.GetElapsedTime(started).TotalMilliseconds;
+                var elapsedMilliseconds = Stopwatch.GetElapsedTime(started).TotalMilliseconds;
+                timing.HttpMilliseconds += elapsedMilliseconds;
+                var statusCode = response is null ? (int?)null : (int)response.StatusCode;
+                networkStatus?.RecordHttp(elapsedMilliseconds, transportTiming?.PoolQueueMilliseconds ?? double.NaN, statusCode);
+
+                if (logger.IsEnabled(LogLevel.Debug))
+                {
+                    transportTiming?.Log(logger, timing, timing.HttpAttempts, statusCode, response?.Version.ToString(), elapsedMilliseconds);
+                }
             }
         }
     }
 
     private async Task<string> SendMutationForJsonAsync(string path, IReadOnlyDictionary<string, string> form, CancellationToken cancellationToken)
     {
-        ThrowIfRateLimited();
+        ThrowIfRateLimited(path);
         await _mutationLock.WaitAsync(cancellationToken);
         try
         {
-            ThrowIfRateLimited();
+            ThrowIfRateLimited(path);
             using var request = CreateRequest(HttpMethod.Post, path);
             request.Content = new FormUrlEncodedContent(form);
             logger.LogDebug("Lichess > POST {Path}", path);
@@ -343,7 +354,7 @@ public sealed class LichessClient(HttpClient httpClient, IOptions<LichessOptions
     {
         while (true)
         {
-            await WaitForRateLimitAsync(cancellationToken);
+            await WaitForRateLimitAsync(path, cancellationToken);
             using var request = CreateRequest(HttpMethod.Get, path);
             request.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue(accept));
             var response = await httpClient.SendAsync(request, cancellationToken);
@@ -370,30 +381,30 @@ public sealed class LichessClient(HttpClient httpClient, IOptions<LichessOptions
         return request;
     }
 
-    private TimeSpan GetRateLimitDelay()
+    private TimeSpan GetRateLimitDelay(string path)
     {
         lock (_rateLimitLock)
         {
-            return _rateLimitedUntil - _timeProvider.GetUtcNow();
+            return _rateLimits.TryGetValue(GetRateLimitScope(path), out var state) ? state.RetryAt - _timeProvider.GetUtcNow() : TimeSpan.Zero;
         }
     }
 
-    private void ThrowIfRateLimited()
+    private void ThrowIfRateLimited(string path)
     {
         lock (_rateLimitLock)
         {
-            if (_rateLimitedUntil > _timeProvider.GetUtcNow())
+            if (_rateLimits.TryGetValue(GetRateLimitScope(path), out var state) && state.RetryAt > _timeProvider.GetUtcNow())
             {
-                throw new LichessRateLimitException(_rateLimitedUntil);
+                throw new LichessRateLimitException(state.RetryAt);
             }
         }
     }
 
-    private async Task WaitForRateLimitAsync(CancellationToken cancellationToken)
+    private async Task WaitForRateLimitAsync(string path, CancellationToken cancellationToken)
     {
         while (true)
         {
-            var delay = GetRateLimitDelay();
+            var delay = GetRateLimitDelay(path);
 
             if (delay <= TimeSpan.Zero)
             {
@@ -418,33 +429,40 @@ public sealed class LichessClient(HttpClient httpClient, IOptions<LichessOptions
         int consecutiveRateLimits;
         lock (_rateLimitLock)
         {
-            _consecutiveRateLimits++;
-            consecutiveRateLimits = _consecutiveRateLimits;
+            var scope = GetRateLimitScope(path);
+            _rateLimits.TryGetValue(scope, out var previous);
+            consecutiveRateLimits = (previous?.ConsecutiveRateLimits ?? 0) + 1;
             retryAfter = CalculateRateLimitDelay(consecutiveRateLimits, serverDelay);
             retryAt = _timeProvider.GetUtcNow().Add(retryAfter);
-            _rateLimitedUntil = retryAt > _rateLimitedUntil ? retryAt : _rateLimitedUntil;
-            retryAt = _rateLimitedUntil;
-            _rateLimitPath = GetRateLimitScope(path);
+
+            if (previous is not null && previous.RetryAt > retryAt)
+            {
+                retryAt = previous.RetryAt;
+            }
+
+            _rateLimits[scope] = new RateLimitState(retryAt, consecutiveRateLimits);
         }
 
         var responseBody = await response.Content.ReadAsStringAsync(cancellationToken);
-        logger.LogWarning("Lichess rate limit reached {Count} consecutive times for {Path}; pausing API calls for {Delay} until {RetryAt}. Retry-After: {RetryAfter}. Response: {ResponseBody}", consecutiveRateLimits, path, retryAfter, retryAt, response.Headers.RetryAfter?.ToString(), responseBody);
+        logger.LogWarning("Lichess rate limit reached {Count} consecutive times for {Path}; pausing API calls for {Scope} for {Delay} until {RetryAt}. Retry-After: {RetryAfter}. Response: {ResponseBody}", consecutiveRateLimits, path, GetRateLimitScope(path), retryAfter, StatusFormatter.FormatDateTime(retryAt), response.Headers.RetryAfter?.ToString(), responseBody);
 
-        return new LichessRateLimitException(retryAt);
+        return new LichessRateLimitException(retryAt, isServerResponse: true);
     }
 
     private void ResetRateLimitBackoff(string path)
     {
         lock (_rateLimitLock)
         {
-            if (GetRateLimitScope(path).Equals(_rateLimitPath, StringComparison.Ordinal) && _timeProvider.GetUtcNow() >= _rateLimitedUntil)
+            var scope = GetRateLimitScope(path);
+
+            if (_rateLimits.TryGetValue(scope, out var state) && _timeProvider.GetUtcNow() >= state.RetryAt)
             {
-                _consecutiveRateLimits = 0;
-                _rateLimitedUntil = DateTimeOffset.MinValue;
-                _rateLimitPath = null;
+                _rateLimits.Remove(scope);
             }
         }
     }
+
+    private sealed record RateLimitState(DateTimeOffset RetryAt, int ConsecutiveRateLimits);
 
     private static string GetRateLimitScope(string path) => path.Split('/', StringSplitOptions.RemoveEmptyEntries) switch
     {
@@ -485,7 +503,9 @@ public sealed class LichessClient(HttpClient httpClient, IOptions<LichessOptions
     private static LichessChallenge ParseChallenge(JsonElement challenge)
     {
         var challenger = challenge.GetProperty("challenger");
-        var destination = challenge.TryGetProperty("destUser", out var destinationUser) ? OptionalString(destinationUser, "name") ?? string.Empty : string.Empty;
+        var destination = challenge.TryGetProperty("destUser", out var destinationUser) && destinationUser.ValueKind is JsonValueKind.Object
+            ? OptionalString(destinationUser, "name") ?? string.Empty
+            : string.Empty;
         var timeControl = ParseChallengeTimeControl(challenge);
 
         var challengerIsBot = string.Equals(OptionalString(challenger, "title"), "BOT", StringComparison.OrdinalIgnoreCase);

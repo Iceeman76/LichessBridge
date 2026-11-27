@@ -120,6 +120,23 @@ public sealed class LichessClientTests
     }
 
     [Test]
+    public async Task AccountStreamContinuesAfterChallengeWithNullDestination()
+    {
+        const string body = """
+            {"type":"challenge","challenge":{"id":"c1","rated":true,"speed":"blitz","variant":{"key":"standard"},"timeControl":{"type":"clock","limit":180,"increment":0,"show":"3+0"},"challenger":{"id":"alarm-bot","name":"AlarmBot","title":"BOT"},"destUser":null}}
+            {"type":"gameStart","game":{"id":"g1"}}
+            """;
+        var client = CreateClient(new ScriptedHandler(Ndjson(body)));
+
+        var events = await ReadAllAsync(client.StreamAccountEventsAsync(CancellationToken.None));
+
+        Assert.That(events, Has.Count.EqualTo(2));
+        Assert.That(events[0], Is.TypeOf<ChallengeEvent>());
+        Assert.That(((ChallengeEvent)events[0]).Challenge.Destination, Is.Empty);
+        Assert.That(events[1], Is.EqualTo(new GameStartEvent("g1")));
+    }
+
+    [Test]
     public async Task GameStreamParsesFullStateUpdatesAndUnknownEvents()
     {
         const string body =
@@ -223,7 +240,7 @@ public sealed class LichessClientTests
     }
 
     [Test]
-    public async Task ChallengeRateLimitFailsPromptlyAndPreventsChallengeRequestsDuringCooldown()
+    public async Task ChallengeRateLimitFailsPromptlyAndPreventsOutgoingChallengeRequestsDuringCooldown()
     {
         var timeProvider = new FakeTimeProvider();
         var response = new HttpResponseMessage(HttpStatusCode.TooManyRequests) { Content = new StringContent("challenge limit") };
@@ -235,15 +252,13 @@ public sealed class LichessClientTests
         var challenge = new BotChallengeRequest(false, "standard", 180, 2);
         var retryAt = timeProvider.GetUtcNow().AddMinutes(5);
         var exception = await Assert.ThrowsAsync<LichessRateLimitException>(() => client.CreateChallengeAsync("Bot", challenge, CancellationToken.None));
-        await Assert.ThrowsAsync<LichessRateLimitException>(() => client.CreateChallengeAsync("OtherBot", challenge, CancellationToken.None));
-        await Assert.ThrowsAsync<LichessRateLimitException>(() => client.AcceptChallengeAsync("incoming", CancellationToken.None));
-        await Assert.ThrowsAsync<LichessRateLimitException>(() => client.DeclineChallengeAsync("incoming", "later", CancellationToken.None));
-        await Assert.ThrowsAsync<LichessRateLimitException>(() => client.CancelChallengeAsync("outgoing", CancellationToken.None));
-        await Assert.ThrowsAsync<LichessRateLimitException>(() => client.GetOnlineBotsAsync(CancellationToken.None));
+        var blockedException = await Assert.ThrowsAsync<LichessRateLimitException>(() => client.CreateChallengeAsync("OtherBot", challenge, CancellationToken.None));
 
         Assert.Multiple(() =>
         {
             Assert.That(exception?.RetryAt, Is.EqualTo(retryAt));
+            Assert.That(exception?.IsServerResponse, Is.True);
+            Assert.That(blockedException?.IsServerResponse, Is.False);
             Assert.That(handler.Requests, Has.Count.EqualTo(1));
             Assert.That(logger.Messages.Last(), Does.Contain("/api/challenge/Bot").And.Contain("challenge limit").And.Contain("Retry-After: 300"));
         });
@@ -270,18 +285,90 @@ public sealed class LichessClientTests
     }
 
     [Test]
-    public async Task AcceptsChallengeAndPlaysAfterCooldownExpires()
+    public async Task AcceptsChallengeAndPlaysDuringCooldownWithoutClearingOutgoingChallengeBackoff()
     {
         var timeProvider = new FakeTimeProvider();
         var handler = new ScriptedHandler(new HttpResponseMessage(HttpStatusCode.TooManyRequests), Empty(), Empty());
         using var httpClient = new HttpClient(handler);
         var client = new LichessClient(httpClient, Options.Create(new LichessOptions { Token = "test-token", BaseUri = new Uri("https://test.invalid") }), NullLogger<LichessClient>.Instance, timeProvider);
         await Assert.ThrowsAsync<LichessRateLimitException>(() => client.CreateChallengeAsync("Bot", new BotChallengeRequest(false, "standard", 180, 2), CancellationToken.None));
-        timeProvider.Advance(TimeSpan.FromSeconds(62));
         await client.AcceptChallengeAsync("incoming", CancellationToken.None);
+        await Assert.ThrowsAsync<LichessRateLimitException>(() => client.CreateChallengeAsync("OtherBot", new BotChallengeRequest(false, "standard", 180, 2), CancellationToken.None));
         await client.PlayMoveAsync("game", new ChessMove("e2e4"), CancellationToken.None);
+        await Assert.ThrowsAsync<LichessRateLimitException>(() => client.CreateChallengeAsync("ThirdBot", new BotChallengeRequest(false, "standard", 180, 2), CancellationToken.None));
 
         Assert.That(handler.Requests.Select(request => request.Path), Is.EqualTo(["/api/challenge/Bot", "/api/challenge/incoming/accept", "/api/bot/game/game/move/e2e4"]));
+    }
+
+    [Test]
+    public async Task AcceptChallengeDuringCooldownReportsServerRateLimitWithoutRetrying()
+    {
+        var timeProvider = new FakeTimeProvider();
+        var response = new HttpResponseMessage(HttpStatusCode.TooManyRequests);
+        response.Headers.RetryAfter = new System.Net.Http.Headers.RetryConditionHeaderValue(TimeSpan.FromMinutes(5));
+        var handler = new ScriptedHandler(new HttpResponseMessage(HttpStatusCode.TooManyRequests), response);
+        using var httpClient = new HttpClient(handler);
+        var client = new LichessClient(httpClient, Options.Create(new LichessOptions { Token = "test-token", BaseUri = new Uri("https://test.invalid") }), NullLogger<LichessClient>.Instance, timeProvider);
+        await Assert.ThrowsAsync<LichessRateLimitException>(() => client.CreateChallengeAsync("Bot", new BotChallengeRequest(false, "standard", 180, 2), CancellationToken.None));
+        var exception = await Assert.ThrowsAsync<LichessRateLimitException>(() => client.AcceptChallengeAsync("incoming", CancellationToken.None));
+        var blockedException = await Assert.ThrowsAsync<LichessRateLimitException>(() => client.AcceptChallengeAsync("another", CancellationToken.None));
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(exception?.RetryAt, Is.EqualTo(timeProvider.GetUtcNow().AddMinutes(5)));
+            Assert.That(exception?.IsServerResponse, Is.True);
+            Assert.That(blockedException?.IsServerResponse, Is.False);
+            Assert.That(handler.Requests.Select(request => request.Path), Is.EqualTo(["/api/challenge/Bot", "/api/challenge/incoming/accept"]));
+        });
+    }
+
+    [Test]
+    public async Task OpensGameStreamDuringOutgoingChallengeCooldown()
+    {
+        const string body = "{\"type\":\"gameState\",\"moves\":\"\",\"wtime\":1000,\"btime\":2000,\"status\":\"started\"}\n";
+        var timeProvider = new FakeTimeProvider();
+        var handler = new ScriptedHandler(new HttpResponseMessage(HttpStatusCode.TooManyRequests), Ndjson(body));
+        using var httpClient = new HttpClient(handler);
+        var client = new LichessClient(httpClient, Options.Create(new LichessOptions { Token = "test-token", BaseUri = new Uri("https://test.invalid") }), NullLogger<LichessClient>.Instance, timeProvider);
+        await Assert.ThrowsAsync<LichessRateLimitException>(() => client.CreateChallengeAsync("Bot", new BotChallengeRequest(false, "standard", 180, 2), CancellationToken.None));
+        using var cancellation = new CancellationTokenSource(TimeSpan.FromSeconds(3));
+        var events = await ReadAllAsync(client.StreamGameAsync("game", cancellation.Token));
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(events, Has.Count.EqualTo(1));
+            Assert.That(handler.Requests.Select(request => request.Path), Is.EqualTo(["/api/challenge/Bot", "/api/bot/game/stream/game"]));
+        });
+    }
+
+    [Test]
+    public async Task MoveRateLimitWaitsBeforeRetryingWithIndependentBackoff()
+    {
+        var timeProvider = new FakeTimeProvider();
+        var challengeResponse = new HttpResponseMessage(HttpStatusCode.TooManyRequests);
+        challengeResponse.Headers.RetryAfter = new System.Net.Http.Headers.RetryConditionHeaderValue(TimeSpan.FromMinutes(5));
+        var handler = new ScriptedHandler(challengeResponse, new HttpResponseMessage(HttpStatusCode.TooManyRequests), Empty());
+        using var httpClient = new HttpClient(handler);
+        var logger = new RateLimitLogger();
+        var client = new LichessClient(httpClient, Options.Create(new LichessOptions { Token = "test-token", BaseUri = new Uri("https://test.invalid") }), logger, timeProvider);
+        await Assert.ThrowsAsync<LichessRateLimitException>(() => client.CreateChallengeAsync("Bot", new BotChallengeRequest(false, "standard", 180, 2), CancellationToken.None));
+        using var cancellation = new CancellationTokenSource(TimeSpan.FromSeconds(3));
+        var move = client.PlayMoveAsync("game", new ChessMove("e2e4"), cancellation.Token);
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(move.IsCompleted, Is.False);
+            Assert.That(handler.Requests, Has.Count.EqualTo(2));
+            Assert.That(logger.Messages.Last(), Does.Contain("1 consecutive times").And.Contain("/api/bot/game/move"));
+        });
+
+        timeProvider.Advance(TimeSpan.FromSeconds(61));
+        Assert.That(handler.Requests, Has.Count.EqualTo(2));
+        timeProvider.Advance(TimeSpan.FromSeconds(1));
+        await move;
+        await Assert.ThrowsAsync<LichessRateLimitException>(() => client.CreateChallengeAsync("OtherBot", new BotChallengeRequest(false, "standard", 180, 2), CancellationToken.None));
+
+        Assert.That(handler.Requests.Select(request => request.Path), Is.EqualTo(["/api/challenge/Bot", "/api/bot/game/game/move/e2e4", "/api/bot/game/game/move/e2e4"]));
     }
 
     private static LichessClient CreateClient(HttpMessageHandler handler) => new(new HttpClient(handler), Options.Create(new LichessOptions { Token = "test-token", BaseUri = new Uri("https://test.invalid") }), NullLogger<LichessClient>.Instance);
