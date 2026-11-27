@@ -214,7 +214,9 @@ public sealed class GameController(ILichessClient lichess, IChessEngineFactory e
             }
             catch (Exception exception) when (exception is not OperationCanceledException and not InvalidDataException and not NotSupportedException)
             {
-                await HandleUnrecoverableGameFailureAsync(gameId, session.OpponentName, exception, gameFinishedToken, cancellationToken);
+                logger.LogError(exception, "Game against {Opponent} cannot continue locally; waiting for Lichess to finish the game [GameId: {GameId}]", session.OpponentName, gameId);
+                statusDisplay.Show("Play interrupted. Waiting for Lichess to finish the game...");
+                await WaitForGameEndAsync(gameId, session, gameFinishedToken, cancellationToken);
                 return new GameCompletion(session.OpponentFirstMoveTimedOut ? gamesOptions.Value.AbortIfNoMoveSeconds : null);
             }
         }
@@ -234,41 +236,29 @@ public sealed class GameController(ILichessClient lichess, IChessEngineFactory e
         }
     }
 
-    private async Task HandleUnrecoverableGameFailureAsync(string gameId, string opponentName, Exception exception, CancellationToken gameFinishedToken, CancellationToken cancellationToken)
+    private async Task WaitForGameEndAsync(string gameId, GameSession session, CancellationToken gameFinishedToken, CancellationToken cancellationToken)
     {
-        logger.LogError(exception, "Game against {Opponent} cannot continue; resigning instead of leaving a live game to lose on time [GameId: {GameId}]", opponentName, gameId);
-        statusDisplay.Show("Game cannot continue; resigning...");
+        session.FirstMoveDeadline = null;
+        using var waitCancellation = CancellationTokenSource.CreateLinkedTokenSource(gameFinishedToken, cancellationToken);
 
         try
         {
-            await lichess.ResignGameAsync(gameId, cancellationToken);
+            while (session.Result is null && waitCancellation.IsCancellationRequested is false)
+            {
+                await using var events = lichess.StreamGameAsync(gameId, waitCancellation.Token).GetAsyncEnumerator(waitCancellation.Token);
+                while (await ReadEventAsync(events, gameId, session, waitCancellation.Token) is { } streamEvent)
+                {
+                    if (GetGameState(streamEvent) is { IsFinished: true } finalState)
+                    {
+                        session.Result = CreateResult(finalState);
+                        logger.LogInformation("Game against {Opponent} finished: {Result}. Reason: {Reason} [GameId: {GameId}]", session.OpponentName, session.Result.Result, session.Result.Reason, gameId);
+                        break;
+                    }
+                }
+            }
         }
-        catch (Exception resignException) when (resignException is not OperationCanceledException)
+        catch (OperationCanceledException) when (gameFinishedToken.IsCancellationRequested && cancellationToken.IsCancellationRequested is false)
         {
-            logger.LogError(resignException, "Could not resign failed game against {Opponent}; waiting briefly for Lichess gameFinish [GameId: {GameId}]", opponentName, gameId);
-        }
-
-        if (gameFinishedToken.IsCancellationRequested is false)
-        {
-            var waitTimeout = TimeSpan.FromSeconds(gamesOptions.Value.GameFinishWaitTimeoutSeconds);
-            using var finishedOrStopped = CancellationTokenSource.CreateLinkedTokenSource(gameFinishedToken, cancellationToken);
-            finishedOrStopped.CancelAfter(waitTimeout);
-            try
-            {
-                await Task.Delay(Timeout.InfiniteTimeSpan, finishedOrStopped.Token);
-            }
-            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
-            {
-                throw;
-            }
-            catch (OperationCanceledException) when (gameFinishedToken.IsCancellationRequested)
-            {
-                logger.LogDebug("Received gameFinish for failed game against {Opponent} [GameId: {GameId}]", opponentName, gameId);
-            }
-            catch (OperationCanceledException)
-            {
-                logger.LogWarning("No gameFinish received for failed game against {Opponent} within {Timeout}; releasing local game state so the bridge can recover [GameId: {GameId}]", opponentName, waitTimeout, gameId);
-            }
         }
 
         await SavePgnAsync(gameId, cancellationToken);
@@ -295,6 +285,12 @@ public sealed class GameController(ILichessClient lichess, IChessEngineFactory e
             }
 
             await ProcessEventAsync(gameId, account, engine, session, streamEvent, gameFinishedToken, cancellationToken);
+
+            if (session.RefreshAfterRejectedMove)
+            {
+                session.RefreshAfterRejectedMove = false;
+                return;
+            }
         }
     }
 
@@ -454,6 +450,11 @@ public sealed class GameController(ILichessClient lichess, IChessEngineFactory e
 
         if (session.LastActedPly == gameState.Moves.Count)
         {
+            if (session.RejectedMovePly == gameState.Moves.Count)
+            {
+                return;
+            }
+
             var opponent = botColor == ChessColor.White ? game.BlackName : game.WhiteName;
             StartOpponentFirstMoveTimeout(session, gameState.Moves, botColor);
             statusDisplay.Show($"Waiting for {opponent}...");
@@ -486,10 +487,30 @@ public sealed class GameController(ILichessClient lichess, IChessEngineFactory e
             await lichess.PlayMoveAsync(gameId, move, moveCancellation.Token);
             timing.Completed = Stopwatch.GetTimestamp();
             timing.CompletedUtc = DateTimeOffset.UtcNow;
+            session.RejectedMovePly = null;
             logger.LogInformation("Game against {Opponent}: {Engine} plays {Move} after {Elapsed} [GameId: {GameId}]", session.OpponentName, account.Username, move, Stopwatch.GetElapsedTime(timing.PositionCompleted, timing.ControllerReceived), gameId);
             StartOpponentFirstMoveTimeout(session, [.. gameState.Moves, move], botColor);
             var opponentName = botColor == ChessColor.White ? game.BlackName : game.WhiteName;
             statusDisplay.Show($"Waiting for {opponentName}...");
+        }
+        catch (HttpRequestException exception) when (exception.StatusCode is HttpStatusCode.BadRequest && timing.HttpStarted is not 0 && timing.Completed is 0)
+        {
+            timing.Outcome = "http-rejected";
+            session.ClockTracker.Discard(gameState.Moves.Count + 1);
+
+            if (session.RejectedMovePly == gameState.Moves.Count)
+            {
+                logger.LogWarning(exception, "Lichess rejected {Move} again against {Opponent}; waiting for a game update [GameId: {GameId}]", playedMove, session.OpponentName, gameId);
+                statusDisplay.Show("Move rejected again. Waiting for a game update...");
+
+                return;
+            }
+
+            session.RejectedMovePly = gameState.Moves.Count;
+            session.LastActedPly = -1;
+            session.RefreshAfterRejectedMove = true;
+            logger.LogDebug(exception, "Lichess rejected {Move} against {Opponent}; refreshing the game state [GameId: {GameId}]", playedMove, session.OpponentName, gameId);
+            statusDisplay.Show("Move rejected. Refreshing the game state...");
         }
         catch (OperationCanceledException) when (gameFinishedToken.IsCancellationRequested && cancellationToken.IsCancellationRequested is false)
         {
@@ -691,6 +712,8 @@ public sealed class GameController(ILichessClient lichess, IChessEngineFactory e
         public string OpponentName { get; set; } = "unknown opponent";
         public GameResult? Result { get; set; }
         public int LastActedPly { get; set; } = -1;
+        public int? RejectedMovePly { get; set; }
+        public bool RefreshAfterRejectedMove { get; set; }
         public int LastPonderedPly { get; set; } = -1;
         public int LastSeenPly { get; set; }
         public TimeSpan ReconnectDelay { get; set; } = TimeSpan.FromSeconds(1);

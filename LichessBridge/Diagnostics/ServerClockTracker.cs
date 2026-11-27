@@ -13,6 +13,8 @@ public sealed class ServerClockTracker
         pending.TryAdd(ply, new PendingMove([.. before.Moves, move], color, color is ChessColor.White ? before.WhiteTimeMilliseconds : before.BlackTimeMilliseconds, increment, correlationId));
     }
 
+    public void Discard(int ply) => pending.Remove(ply);
+
     public IReadOnlyList<ServerClockMeasurement> Observe(GameState state)
     {
         var measurements = new List<ServerClockMeasurement>();

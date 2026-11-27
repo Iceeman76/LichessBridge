@@ -170,27 +170,53 @@ public sealed class GameControllerTests
         });
     }
 
-    [TestCase(System.Net.HttpStatusCode.BadGateway, true)]
-    [TestCase(System.Net.HttpStatusCode.ServiceUnavailable, true)]
-    [TestCase(System.Net.HttpStatusCode.GatewayTimeout, true)]
-    [TestCase(System.Net.HttpStatusCode.RequestTimeout, true)]
-    [TestCase(System.Net.HttpStatusCode.TooManyRequests, true)]
-    [TestCase(System.Net.HttpStatusCode.BadRequest, false)]
-    [TestCase(System.Net.HttpStatusCode.Unauthorized, false)]
-    [TestCase(null, true)]
-    public async Task ReconnectsAfterTransientFailureAndResignsAfterPermanentFailure(System.Net.HttpStatusCode? statusCode, bool reconnects)
+    [TestCase(System.Net.HttpStatusCode.BadGateway)]
+    [TestCase(System.Net.HttpStatusCode.ServiceUnavailable)]
+    [TestCase(System.Net.HttpStatusCode.GatewayTimeout)]
+    [TestCase(System.Net.HttpStatusCode.RequestTimeout)]
+    [TestCase(System.Net.HttpStatusCode.TooManyRequests)]
+    [TestCase(null)]
+    public async Task ReconnectsAfterTransientMoveFailure(System.Net.HttpStatusCode? statusCode)
     {
         var lichess = new FakeLichessClient([CreateFullGame(), new GameStateEvent(CreateState(["e2e4"], 300_000, 300_000, "mate", ChessColor.White))]) { MoveException = new HttpRequestException("connection failed", null, statusCode) };
         var controller = CreateController(lichess, new FakeEngine([new ChessMove("e2e4"), new ChessMove("e2e4")]));
-        lichess.GameResigned += () => controller.NotifyGameFinished("game");
         using var cancellation = new CancellationTokenSource(TimeSpan.FromSeconds(5));
 
         await controller.PlayAsync("game", CreateAccount(), cancellation.Token);
 
         Assert.Multiple(() =>
         {
-            Assert.That(lichess.StreamCount, Is.EqualTo(reconnects ? 2 : 1));
-            Assert.That(lichess.ResignedGames, Is.EqualTo(reconnects ? Array.Empty<string>() : ["game"]));
+            Assert.That(lichess.StreamCount, Is.EqualTo(2));
+            Assert.That(lichess.ResignedGames, Is.Empty);
+        });
+    }
+
+    [TestCase(true, 1, 0)]
+    [TestCase(false, 1, 1)]
+    [TestCase(false, 2, 0)]
+    public async Task RefreshesAfterRejectedMoveAndRetriesAtMostOnce(bool alreadyFinished, int rejectedMoves, int acceptedMoves)
+    {
+        var initialGame = CreateFullGame();
+        var finalState = new GameStateEvent(initialGame.State with { Status = "draw" });
+        var lichess = new FakeLichessClient([initialGame])
+        {
+            MoveException = new HttpRequestException("move rejected", null, System.Net.HttpStatusCode.BadRequest),
+            RejectedMoveCount = rejectedMoves,
+            ReconnectedEvents = alreadyFinished ? [initialGame with { State = finalState.State }] : [initialGame, new GameStateEvent(initialGame.State), finalState]
+        };
+        var engine = new FakeEngine([new ChessMove("e2e4"), new ChessMove("d2d4")]);
+        var controller = CreateController(lichess, engine);
+        using var cancellation = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+
+        await controller.PlayAsync("game", CreateAccount(), cancellation.Token);
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(lichess.StreamCount, Is.EqualTo(2));
+            Assert.That(lichess.MoveAttempts, Is.EqualTo(rejectedMoves + acceptedMoves));
+            Assert.That(lichess.PlayedMoves, Has.Count.EqualTo(acceptedMoves));
+            Assert.That(lichess.ResignedGames, Is.Empty);
+            Assert.That(engine.Result?.Result, Is.EqualTo("1/2-1/2"));
         });
     }
 
@@ -442,22 +468,26 @@ public sealed class GameControllerTests
 
     [TestCase(false)]
     [TestCase(true)]
-    public async Task ResignsWhenEngineReturnsInvalidSearchData(bool failsWhileSettingPosition)
+    public async Task KeepsGameActiveUntilAccountFinishWhenEngineReturnsInvalidSearchData(bool failsWhileSettingPosition)
     {
-        var lichess = new FakeLichessClient([CreateFullGame()]);
+        var lichess = new FakeLichessClient([CreateFullGame()]) { WaitAfterEvents = true };
         var engine = new FakeEngine([])
         {
             MoveException = failsWhileSettingPosition ? null : new InvalidDataException("Invalid engine move"),
             PositionException = failsWhileSettingPosition ? new InvalidDataException("Unexpected engine search response") : null
         };
         var controller = CreateController(lichess, engine);
-        lichess.GameResigned += () => controller.NotifyGameFinished("game");
+        using var cancellation = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        var playing = controller.PlayAsync("game", CreateAccount(), cancellation.Token);
 
-        await controller.PlayAsync("game", CreateAccount(), CancellationToken.None);
+        Assert.That(playing.IsCompleted, Is.False);
+        Assert.That(lichess.StreamCount, Is.EqualTo(2));
+        Assert.That(controller.NotifyGameFinished("game"), Is.True);
+        await playing.WaitAsync(TimeSpan.FromSeconds(2));
 
         Assert.Multiple(() =>
         {
-            Assert.That(lichess.ResignedGames, Is.EqualTo(["game"]));
+            Assert.That(lichess.ResignedGames, Is.Empty);
             Assert.That(lichess.PlayedMoves, Is.Empty);
             Assert.That(engine.Disposed, Is.True);
         });
@@ -501,10 +531,11 @@ public sealed class GameControllerTests
 
     private sealed class FakeLichessClient(IReadOnlyList<GameStreamEvent> events) : ILichessClient
     {
-        public event Action? GameResigned;
         public HttpRequestException? MoveException { get; init; }
         public int StreamCount { get; private set; }
-        private bool moveFailed;
+        public int MoveAttempts { get; private set; }
+        public int RejectedMoveCount { get; init; } = 1;
+        public IReadOnlyList<GameStreamEvent>? ReconnectedEvents { get; init; }
         public Exception? PgnException { get; init; }
         public List<ChessMove> PlayedMoves { get; } = [];
         public List<string> ChatMessages { get; } = [];
@@ -530,7 +561,7 @@ public sealed class GameControllerTests
         {
             StreamCount++;
 
-            foreach (var streamEvent in events)
+            foreach (var streamEvent in StreamCount is 1 ? events : ReconnectedEvents ?? events)
             {
                 yield return streamEvent;
             }
@@ -551,10 +582,10 @@ public sealed class GameControllerTests
 
         public Task PlayMoveAsync(string gameId, ChessMove move, CancellationToken cancellationToken)
         {
-            if (moveFailed is false && MoveException is not null)
-            {
-                moveFailed = true;
+            MoveAttempts++;
 
+            if (MoveAttempts <= RejectedMoveCount && MoveException is not null)
+            {
                 return Task.FromException(MoveException);
             }
 
@@ -574,7 +605,6 @@ public sealed class GameControllerTests
         public Task ResignGameAsync(string gameId, CancellationToken cancellationToken)
         {
             ResignedGames.Add(gameId);
-            GameResigned?.Invoke();
 
             return Task.CompletedTask;
         }
