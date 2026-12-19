@@ -220,11 +220,13 @@ public sealed class GameControllerTests
         });
     }
 
-    [TestCase("alarm-bot", "opponent", 1825, 1740)]
-    [TestCase("opponent", "alarm-bot", 1740, 1825)]
-    public async Task SendsEngineRatingBeforeOpponentRating(string whiteId, string blackId, int expectedEngineRating, int expectedOpponentRating)
+    [TestCase("alarm-bot", "opponent", 1825, 1740, 1825, 1740)]
+    [TestCase("opponent", "alarm-bot", 1825, 1740, 1740, 1825)]
+    [TestCase("alarm-bot", "opponent", null, 1740, 0, 1740)]
+    [TestCase("opponent", "alarm-bot", null, 1740, 1740, 0)]
+    public async Task SendsEngineRatingBeforeOpponentRating(string whiteId, string blackId, int? whiteRating, int? blackRating, int expectedEngineRating, int expectedOpponentRating)
     {
-        var game = CreateFullGame(whiteId: whiteId, blackId: blackId, state: CreateState([], 1_000, 1_000, "draw")) with { WhiteRating = 1825, BlackRating = 1740 };
+        var game = CreateFullGame(whiteId: whiteId, blackId: blackId, state: CreateState([], 1_000, 1_000, "draw")) with { WhiteRating = whiteRating, BlackRating = blackRating };
         var engine = new FakeEngine([]);
         var controller = CreateController(new FakeLichessClient([game]), engine);
 

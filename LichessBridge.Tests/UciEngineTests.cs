@@ -435,6 +435,30 @@ public sealed class UciEngineTests
         });
     }
 
+    [TestCase(1910, 2050, "1-0")]
+    [TestCase(0, 2050, "1/2-1/2")]
+    public async Task SendsAdvertisedAlarmGameRatingsAndResult(int engineRating, int opponentRating, string result)
+    {
+        var settings = new UciTestSettings
+        {
+            Options = ["option name Alarm Game Ratings type string default 0 0", "option name Alarm Game Result type string default <empty>"]
+        };
+        await using var process = new EngineProcess(uci: settings);
+        await using var engine = process.CreateEngine(CreateOptions(process));
+        await engine.StartAsync(CancellationToken.None);
+        await engine.SetRatingsAsync(engineRating, opponentRating, CancellationToken.None);
+        await engine.SetPositionAsync([], 60, 2, CancellationToken.None);
+        await engine.GetMoveAsync(ChessColor.White, new ChessClock(60000, 60000), CancellationToken.None);
+        await engine.SendResultAsync(new GameResult(result, "test"), CancellationToken.None);
+
+        Assert.That(process.Commands, Is.EqualTo(new[]
+        {
+            "uci", "isready", "ucinewgame", $"setoption name Alarm Game Ratings value {engineRating} {opponentRating}", "isready",
+            "position startpos", "go wtime 60000 btime 60000 winc 2000 binc 2000",
+            $"setoption name Alarm Game Result value {result}", "isready"
+        }));
+    }
+
     [Test]
     public async Task PublishesOnlyExactDepthResultsAsAnalysis()
     {

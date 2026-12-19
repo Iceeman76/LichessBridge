@@ -346,12 +346,12 @@ public sealed class GameController(ILichessClient lichess, IChessEngineFactory e
             UpdateConsoleClock(gameId, GetBotColor(game, account.Id), game.State, streamEvent.ReceivedTimestamp);
             StartGame(gameId, account, session, game);
 
-            if (game is { WhiteRating: { } whiteRating, BlackRating: { } blackRating })
+            if (game.WhiteRating is not null || game.BlackRating is not null)
             {
                 var enginePlaysWhite = GetBotColor(game, account.Id) == ChessColor.White;
-                var engineRating = enginePlaysWhite ? whiteRating : blackRating;
-                var opponentRating = enginePlaysWhite ? blackRating : whiteRating;
-                await engine.SetRatingsAsync(engineRating, opponentRating, cancellationToken);
+                var engineRating = enginePlaysWhite ? game.WhiteRating : game.BlackRating;
+                var opponentRating = enginePlaysWhite ? game.BlackRating : game.WhiteRating;
+                await engine.SetRatingsAsync(engineRating ?? 0, opponentRating ?? 0, cancellationToken);
             }
 
             await SendChatMessageAsync(gameId, chatOptions.Value.StartMessage, session.StartMessageSent, cancellationToken);

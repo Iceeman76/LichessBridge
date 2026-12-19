@@ -45,6 +45,7 @@ public sealed class UciEngine : IChessEngine
     private ChessMove? predictedMove;
     private ChessColor? engineColor;
     private ChessClock lastClock;
+    private (int Engine, int Opponent) gameRatings;
     private int incrementMilliseconds;
     private SearchMode searchMode;
     private bool isStarted;
@@ -130,6 +131,13 @@ public sealed class UciEngine : IChessEngine
         if (isGameInitialized is false)
         {
             await SendAsync("ucinewgame", cancellationToken);
+
+            if (advertisedOptions.TryGetValue("Alarm Game Ratings", out var ratingsOption))
+            {
+                var ratings = FormattableString.Invariant($"{gameRatings.Engine} {gameRatings.Opponent}");
+                await SendAsync(ratingsOption.FormatCommand(ratings), cancellationToken);
+            }
+
             await WaitUntilReadyAsync(cancellationToken);
             lastClock = new ChessClock(initialSeconds * 1000, initialSeconds * 1000);
             isGameInitialized = true;
@@ -145,7 +153,12 @@ public sealed class UciEngine : IChessEngine
 
     }
 
-    public Task SetRatingsAsync(int engineRating, int opponentRating, CancellationToken cancellationToken) => Task.CompletedTask;
+    public Task SetRatingsAsync(int engineRating, int opponentRating, CancellationToken cancellationToken)
+    {
+        gameRatings = (engineRating, opponentRating);
+
+        return Task.CompletedTask;
+    }
 
     public Task StartPonderingAsync(CancellationToken cancellationToken) => StartPonderingAsync(lastClock, cancellationToken);
 
@@ -257,7 +270,16 @@ public sealed class UciEngine : IChessEngine
         }
     }
 
-    public Task SendResultAsync(GameResult result, CancellationToken cancellationToken) => StopSearchAsync(cancellationToken);
+    public async Task SendResultAsync(GameResult result, CancellationToken cancellationToken)
+    {
+        await StopSearchAsync(cancellationToken);
+
+        if (isGameInitialized && advertisedOptions.TryGetValue("Alarm Game Result", out var resultOption) && result.Result is "1-0" or "0-1" or "1/2-1/2")
+        {
+            await SendAsync(resultOption.FormatCommand(result.Result), cancellationToken);
+            await WaitUntilReadyAsync(cancellationToken);
+        }
+    }
 
     public async Task StopAsync(CancellationToken cancellationToken)
     {
