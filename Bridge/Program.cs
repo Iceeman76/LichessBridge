@@ -1,3 +1,4 @@
+using System.Text;
 using DotNetLab.Bridge;
 using DotNetLab.LichessBridge;
 using DotNetLab.LichessBridge.Status;
@@ -8,6 +9,11 @@ using Spectre.Console;
 
 if (Console.IsOutputRedirected is false)
 {
+    if (OperatingSystem.IsWindows())
+    {
+        Console.OutputEncoding = Encoding.UTF8;
+    }
+
     AnsiConsole.Clear();
 }
 
