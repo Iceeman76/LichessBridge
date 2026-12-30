@@ -19,5 +19,6 @@ internal sealed record UciTestSettings
     public bool OmitUciOk { get; init; }
     public bool OmitReadyOk { get; init; }
     public bool OmitStopReply { get; init; }
+    public int MoveDelayMilliseconds { get; init; }
     public int StopDelayMilliseconds { get; init; }
 }

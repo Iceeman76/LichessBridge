@@ -690,6 +690,24 @@ public sealed class UciEngineTests
     }
 
     [Test]
+    public async Task GivesTheEngineTimeToSearchWithLessThanTheNormalReserve()
+    {
+        await using var process = new EngineProcess(uci: new UciTestSettings { MoveDelayMilliseconds = 150 });
+        await using var engine = process.CreateEngine(CreateOptions(process));
+        await engine.StartAsync(CancellationToken.None);
+        await engine.SetPositionAsync([], 60, 0, CancellationToken.None);
+
+        var move = await engine.GetMoveAsync(ChessColor.White, new ChessClock(1290, 60_000), CancellationToken.None);
+        await engine.StopAsync(CancellationToken.None);
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(move.Value, Is.EqualTo("g1f3"));
+            Assert.That(process.Commands, Does.Not.Contain("stop"));
+        });
+    }
+
+    [Test]
     public async Task RequestsImmediateMoveBeforeClockExpires()
     {
         await using var process = new EngineProcess(uci: new UciTestSettings { WaitForStop = true });

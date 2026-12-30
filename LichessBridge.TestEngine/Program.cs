@@ -110,6 +110,7 @@ static async Task RunUciAsync(JsonElement settings)
 
             if (searchMode is "move" && settings.GetProperty("WaitForStop").GetBoolean() is false)
             {
+                await Task.Delay(settings.GetProperty("MoveDelayMilliseconds").GetInt32());
                 Console.WriteLine(activeMove);
                 activeMove = null;
             }

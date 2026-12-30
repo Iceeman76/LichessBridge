@@ -205,6 +205,7 @@ public sealed class UciEngine : IChessEngine
         engineColor = color;
         lastClock = clock;
         var timing = MoveTiming.Current;
+        var moveStarted = timing?.ReceivedTimestamp ?? Stopwatch.GetTimestamp();
         var continuesPondering = searchMode is SearchMode.Ponder && searchPosition.SequenceEqual(currentPosition);
 
         if (timing is not null)
@@ -237,17 +238,21 @@ public sealed class UciEngine : IChessEngine
             }
 
             EngineOutput response;
-            var reserve = Math.Max(0, options.MoveOverheadMilliseconds) + 1000 + EmergencyMoveGrace.TotalMilliseconds;
-            var timeout = TimeSpan.FromMilliseconds(Math.Max(1, clock.For(color) - reserve));
+            var remaining = Math.Max(0, clock.For(color) - options.MoveOverheadMilliseconds);
+            var submissionReserve = Math.Min(remaining / 2.0, Math.Clamp(remaining * 0.375, 220, 1000));
+            var stopReserve = Math.Min(remaining / 6.0, EmergencyMoveGrace.TotalMilliseconds);
+            var replyDeadline = remaining - submissionReserve;
             try
             {
-                response = await ReadResponseAsync("bestmove", timeout, cancellationToken);
+                var searchWait = TimeSpan.FromMilliseconds(Math.Max(1, replyDeadline - stopReserve - Stopwatch.GetElapsedTime(moveStarted).TotalMilliseconds));
+                response = await ReadResponseAsync("bestmove", searchWait, cancellationToken);
             }
             catch (TimeoutException)
             {
                 logger.LogWarning("UCI engine did not move before the safety deadline; requesting an immediate move with stop");
                 await SendAsync("stop", cancellationToken);
-                response = await ReadResponseAsync("bestmove", EmergencyMoveGrace, cancellationToken);
+                var stopWait = TimeSpan.FromMilliseconds(Math.Max(1, Math.Min(EmergencyMoveGrace.TotalMilliseconds, replyDeadline - Stopwatch.GetElapsedTime(moveStarted).TotalMilliseconds)));
+                response = await ReadResponseAsync("bestmove", stopWait, cancellationToken);
             }
 
             searchMode = SearchMode.Idle;
