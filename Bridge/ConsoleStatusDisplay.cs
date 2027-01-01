@@ -356,16 +356,7 @@ public sealed class ConsoleStatusDisplay : IStatusDisplay, IDisposable
             engine.AddRow($"[grey]{Escape(FormatSpeed(rating.Speed))}[/]", $"[bold]{rating.Rating}{games}[/]");
         }
 
-        var filters = new Grid();
-        filters.AddColumn();
-        filters.AddColumn();
-        filters.AddRow("[grey]CHALLENGES[/]", string.Empty);
-        filters.AddRow(new Markup("[grey]Mode[/]"), FormatCheckboxes(currentHeader.Modes, ["casual", "rated"]));
-        filters.AddRow(new Markup("[grey]Variant[/]"), FormatCheckboxes(currentHeader.Variants, ["standard", "chess960"]));
-        filters.AddRow(new Markup("[grey]Speed[/]"), FormatCheckboxes(currentHeader.Speeds, ["bullet", "blitz", "rapid"]));
-        filters.AddEmptyRow();
-        filters.AddRow("[grey]OPPONENTS[/]", string.Empty);
-        filters.AddRow(new Markup("[grey]Type[/]"), FormatCheckboxes(currentHeader.Opponents, ["human", "bot"]));
+        var filters = CreateFilterGrid(currentHeader);
 
         var layout = new Table().NoBorder().HideHeaders();
         layout.AddColumn(new TableColumn(string.Empty));
@@ -422,15 +413,41 @@ public sealed class ConsoleStatusDisplay : IStatusDisplay, IDisposable
         };
     }
 
-    private static Markup FormatCheckboxes(IEnumerable<string> selectedValues, IEnumerable<string> standardValues)
+    private static Grid CreateFilterGrid(StatusHeader header)
+    {
+        IRenderable[][] rows =
+        [
+            [new Markup("[grey]CHALLENGES[/]")],
+            [new Markup("[grey]Mode[/]"), .. FormatCheckboxes(header.Modes, ["casual", "rated"])],
+            [new Markup("[grey]Variant[/]"), .. FormatCheckboxes(header.Variants, ["standard", "chess960"])],
+            [new Markup("[grey]Speed[/]"), .. FormatCheckboxes(header.Speeds, ["bullet", "blitz", "rapid"])],
+            [new Text(string.Empty)],
+            [new Markup("[grey]OPPONENTS[/]")],
+            [new Markup("[grey]Type[/]"), .. FormatCheckboxes(header.Opponents, ["human", "bot"])]
+        ];
+        var filters = new Grid();
+        var columns = rows.Max(row => row.Length);
+
+        for (var index = 0; index < columns; index++)
+        {
+            filters.AddColumn(new GridColumn { Padding = new Padding(0, 0, index == columns - 1 ? 0 : 3, 0) });
+        }
+
+        foreach (var row in rows)
+        {
+            filters.AddRow(row);
+        }
+
+        return filters;
+    }
+
+    private static IEnumerable<Markup> FormatCheckboxes(IEnumerable<string> selectedValues, IEnumerable<string> standardValues)
     {
         var selected = selectedValues.ToHashSet(StringComparer.OrdinalIgnoreCase);
         var values = standardValues.Concat(selected).Distinct(StringComparer.OrdinalIgnoreCase);
-        var checkboxes = values.Select(value => selected.Contains(value)
+        return values.Select(value => new Markup(selected.Contains(value)
             ? $"[#7a9e7e][[x]][/] {Escape(FormatSpeed(value))}"
-            : $"[grey][[ ]][/] {Escape(FormatSpeed(value))}");
-
-        return new Markup(string.Join("   ", checkboxes));
+            : $"[grey][[ ]][/] {Escape(FormatSpeed(value))}"));
     }
 
     private static string Truncate(string value, int maximumLength)

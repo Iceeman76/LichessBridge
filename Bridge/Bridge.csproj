@@ -11,9 +11,9 @@
 
     <ItemGroup>
       <ProjectReference Include="..\LichessBridge\LichessBridge.csproj" />
-      <PackageReference Include="Microsoft.Extensions.Hosting" Version="11.0.0" />
-      <PackageReference Include="Microsoft.Extensions.Logging.Console" Version="11.0.0" />
-      <PackageReference Include="Spectre.Console" Version="0.57.2" />
+      <PackageReference Include="Microsoft.Extensions.Hosting" Version="11.0.1" />
+      <PackageReference Include="Microsoft.Extensions.Logging.Console" Version="11.0.1" />
+      <PackageReference Include="Spectre.Console" Version="0.58.0" />
     </ItemGroup>
 
     <ItemGroup>

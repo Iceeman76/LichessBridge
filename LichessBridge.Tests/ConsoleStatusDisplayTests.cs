@@ -1,4 +1,5 @@
 using System.Text;
+using System.Text.RegularExpressions;
 using DotNetLab.Bridge;
 using DotNetLab.LichessBridge.Configuration;
 using DotNetLab.LichessBridge.Domain;
@@ -12,6 +13,23 @@ namespace DotNetLab.LichessBridge.Tests;
 
 public sealed class ConsoleStatusDisplayTests
 {
+    [Test]
+    public async Task AlignsChallengeCheckboxesAcrossRows()
+    {
+        var policy = new ConsoleOutputPolicy(Options.Create(new ConsoleOutputOptions { ConsoleQuietBelowMilliseconds = 0 }), TimeProvider.System);
+        using var output = new RecordingWriter();
+        using var display = new ConsoleStatusDisplay(policy, CreateConsole(output));
+        display.ShowHeader(new StatusHeader("Alarm", EngineProtocol.Uci, "Bot", false, false, ["rated"], ["human", "bot"], ["chess960"], ["bullet", "blitz", "rapid"], []));
+
+        await WaitForOutputAsync(output, "Chess960");
+        var lines = Regex.Replace(output.Text, @"\x1B\[[0-?]*[ -/]*[@-~]", string.Empty).Split('\n');
+        var secondColumnOffsets = new[] { "[x] Rated", "[x] Chess960", "[x] Blitz", "[x] Bot" }
+            .Select(label => lines.First(line => line.Contains(label, StringComparison.Ordinal)).IndexOf(label, StringComparison.Ordinal))
+            .ToArray();
+
+        Assert.That(secondColumnOffsets, Is.All.EqualTo(secondColumnOffsets[0]));
+    }
+
     [TestCase("bbqnnrkr/pppppppp/8/8/8/8/PPPPPPPP/BBQNNRKR w HFhf - 0 1", "Chess960 #0 Blitz")]
     [TestCase("5kr1/pppppppp/8/8/8/8/PPPPPPPP/5KR1 b Gg - 0 1", "Chess960 Blitz")]
     public async Task DisplaysChess960StartFenAndAvailableNumber(string fen, string gameLabel)
