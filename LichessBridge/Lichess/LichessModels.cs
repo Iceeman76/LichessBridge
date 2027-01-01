@@ -17,7 +17,11 @@ public abstract record GameStreamEvent
     public long ReceivedTimestamp { get; init; } = System.Diagnostics.Stopwatch.GetTimestamp();
     public DateTimeOffset ReceivedUtc { get; init; } = DateTimeOffset.UtcNow;
 }
-public sealed record GameFullEvent(string GameId, string WhiteId, string WhiteName, string BlackId, string BlackName, string InitialFen, int InitialSeconds, int IncrementSeconds, GameState State, bool Rated = false, string Speed = "unknown", int? WhiteRating = null, int? BlackRating = null, string? WhiteTitle = null, string? BlackTitle = null) : GameStreamEvent;
+public sealed record GameFullEvent(string GameId, string WhiteId, string WhiteName, string BlackId, string BlackName, string InitialFen, int InitialSeconds, int IncrementSeconds, GameState State, bool Rated = false, string Speed = "unknown", int? WhiteRating = null, int? BlackRating = null, string? WhiteTitle = null, string? BlackTitle = null) : GameStreamEvent
+{
+    public string Variant { get; init; } = "standard";
+    public bool IsChess960 => Variant.Equals("chess960", StringComparison.OrdinalIgnoreCase);
+}
 public sealed record GameStateEvent(GameState State) : GameStreamEvent;
 public sealed record UnknownGameEvent(string Type) : GameStreamEvent;
 

@@ -91,7 +91,7 @@ public sealed class ChallengeFilter(IOptions<LichessOptions> options) : IChallen
             return ChallengeDecision.Declined("generic");
         }
 
-        if (_filter.MaxRatingDifference is int configuredDifference && challenge.ChallengerRating is int challengerRating && botRating is int configuredBotRating && Math.Abs(challengerRating - configuredBotRating) > configuredDifference)
+        if (_filter.MaxRatingDifference is int configuredDifference && challenge.ChallengerRating is int challengerRating && botRating is int configuredBotRating && Math.Abs((long)challengerRating - configuredBotRating) > configuredDifference)
         {
             return ChallengeDecision.Declined("generic");
         }

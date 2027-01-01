@@ -228,7 +228,8 @@ public sealed class LichessBridgeService(ILichessClient lichess, IChallengeFilte
         ResetIdleTimer();
         var isBusy = Volatile.Read(ref _busy) == 1 || Volatile.Read(ref _autoChallengeCreating) == 1 || HasOutgoingChallenge();
         var activeGamesAgainstChallenger = isBusy && IsActiveOpponent(challenge) ? 1 : 0;
-        var botRating = _account?.Ratings.FirstOrDefault(rating => rating.Speed.Equals(challenge.Speed, StringComparison.OrdinalIgnoreCase))?.Rating;
+        var performance = challenge.Variant.Equals("chess960", StringComparison.OrdinalIgnoreCase) ? "chess960" : challenge.Speed;
+        var botRating = FindRating(_account?.Ratings ?? [], performance);
         var decision = challengeFilter.Evaluate(challenge, isBusy, activeGamesAgainstChallenger, botRating);
         if (decision.Accept is false)
         {
@@ -373,7 +374,12 @@ public sealed class LichessBridgeService(ILichessClient lichess, IChallengeFilte
         var timeControl = GameController.FormatTimeControl(profile.InitialSeconds, profile.IncrementSeconds);
         statusDisplay.Show($"Challenging {opponent.Username}: {profile.Mode} {profile.Name} ({timeControl})...");
         var request = new BotChallengeRequest(profile.Mode.Equals("rated", StringComparison.OrdinalIgnoreCase), profile.Variant, profile.InitialSeconds, profile.IncrementSeconds);
-        string challengeId;
+        lock (_autoChallengeLock)
+        {
+            _autoChallengeAttempt = new AutoChallengeAttempt(string.Empty, opponent, profile, timeProvider.GetUtcNow());
+        }
+
+        string? challengeId = null;
         try
         {
             challengeId = await lichess.CreateChallengeAsync(opponent.Username, request, cancellationToken);
@@ -388,6 +394,19 @@ public sealed class LichessBridgeService(ILichessClient lichess, IChallengeFilte
 
             return;
         }
+        finally
+        {
+            if (challengeId is null)
+            {
+                lock (_autoChallengeLock)
+                {
+                    if (_autoChallengeAttempt is { ChallengeId.Length: 0 })
+                    {
+                        _autoChallengeAttempt = null;
+                    }
+                }
+            }
+        }
 
         logger.LogDebug("Lichess created automatic challenge to {Opponent} [ChallengeId: {ChallengeId}]", opponent.Username, challengeId);
         var now = timeProvider.GetUtcNow();
@@ -395,14 +414,17 @@ public sealed class LichessBridgeService(ILichessClient lichess, IChallengeFilte
 
         lock (_autoChallengeLock)
         {
-            _opponentCooldowns[opponent.Id] = new AutoChallengeHistoryValue(now.AddMinutes(autoBotChallengeOptions.Value.OpponentCooldownMinutes), $"Cooldown after challenging {opponent.Username} with profile {profile.Name}");
             _nextProfileIndex = (selection.ProfileIndex + 1) % autoBotChallengeOptions.Value.Profiles.Length;
+            gameStarted = Volatile.Read(ref _busy) is 1;
 
-            if (Volatile.Read(ref _busy) is 1)
+            if (gameStarted is false && _autoChallengeAttempt is null)
             {
-                gameStarted = true;
+                return;
             }
-            else
+
+            _opponentCooldowns[opponent.Id] = new AutoChallengeHistoryValue(now.AddMinutes(autoBotChallengeOptions.Value.OpponentCooldownMinutes), $"Cooldown after challenging {opponent.Username} with profile {profile.Name}");
+
+            if (gameStarted is false)
             {
                 _autoChallengeAttempt = new AutoChallengeAttempt(challengeId, opponent, profile, now);
                 _outgoingChallengeId = challengeId;
@@ -546,7 +568,7 @@ public sealed class LichessBridgeService(ILichessClient lichess, IChallengeFilte
 
         if (maximumRatingDifference is not null && accountRating is not null)
         {
-            if (Math.Abs(opponentRating.GetValueOrDefault() - accountRating.Value) > maximumRatingDifference)
+            if (Math.Abs((long)opponentRating.GetValueOrDefault() - accountRating.Value) > maximumRatingDifference)
             {
                 return "rating-difference";
             }
@@ -731,9 +753,14 @@ public sealed class LichessBridgeService(ILichessClient lichess, IChallengeFilte
                     _opponentCooldowns[entry.Key] = new AutoChallengeHistoryValue(entry.ExpiresAt.ToUniversalTime(), entry.Reason);
                 }
 
-                foreach (var entry in history.DeclineRestrictions.Where(entry => entry.ExpiresAt > now))
+                foreach (var entry in history.DeclineRestrictions)
                 {
-                    _declineRestrictions[entry.Key] = new AutoChallengeHistoryValue(entry.ExpiresAt.ToUniversalTime(), entry.Reason);
+                    var expiresAt = GetDeclineExpiry(entry.Key, entry.ExpiresAt);
+
+                    if (expiresAt > now)
+                    {
+                        _declineRestrictions[entry.Key] = new AutoChallengeHistoryValue(expiresAt.ToUniversalTime(), entry.Reason);
+                    }
                 }
             }
 
@@ -810,10 +837,21 @@ public sealed class LichessBridgeService(ILichessClient lichess, IChallengeFilte
             "standard" or "variant" => RestrictionKey(attempt.Opponent.Id, "variant", attempt.Profile.Variant),
             _ => RestrictionKey(attempt.Opponent.Id, "opponent", string.Empty)
         };
-        var expiresAt = timeProvider.GetUtcNow().AddHours(autoBotChallengeOptions.Value.DeclineHistoryRetentionHours);
+        var expiresAt = GetDeclineExpiry(restriction, timeProvider.GetUtcNow().AddHours(autoBotChallengeOptions.Value.DeclineHistoryRetentionHours));
         _declineRestrictions[restriction] = new AutoChallengeHistoryValue(expiresAt, $"{attempt.Opponent.Username} declined the challenge: {DescribeDeclineReason(reason)}");
+
+        if (expiresAt == DateTimeOffset.MaxValue)
+        {
+            logger.LogInformation("Permanently skipping Chess960 challenges to {Opponent} after decline reason {Reason}", attempt.Opponent.Username, reason);
+
+            return;
+        }
+
         logger.LogInformation("Remembering automatic challenge decline from {Opponent}: reason {Reason}, profile {Profile}, mode {Mode}, variant {Variant}, until {ExpiresAt}", attempt.Opponent.Username, reason, attempt.Profile.Name, attempt.Profile.Mode, attempt.Profile.Variant, StatusFormatter.FormatDateTime(expiresAt));
     }
+
+    private static DateTimeOffset GetDeclineExpiry(string key, DateTimeOffset expiresAt) =>
+        key.EndsWith(RestrictionKey(string.Empty, "variant", "chess960"), StringComparison.OrdinalIgnoreCase) ? DateTimeOffset.MaxValue : expiresAt;
 
     private void RememberChallengeRejection(OnlineBot opponent, string reason)
     {
@@ -855,7 +893,7 @@ public sealed class LichessBridgeService(ILichessClient lichess, IChallengeFilte
         "timecontrol" => "the time control is not accepted",
         "noincrement" => "only accepts games with an increment",
         "standard" => "only accepts standard chess",
-        "variant" => "only accepts variant games",
+        "variant" => "does not accept the requested variant",
         "nobot" => "challenges from bots are not accepted",
         "onlybot" => "only challenges from bots are accepted",
         "later" => "the opponent wants to play later",
@@ -888,7 +926,7 @@ public sealed class LichessBridgeService(ILichessClient lichess, IChallengeFilte
         };
     }
 
-    private static bool IsDashboardRating(string speed) => speed.Equals("bullet", StringComparison.OrdinalIgnoreCase) || speed.Equals("blitz", StringComparison.OrdinalIgnoreCase) || speed.Equals("rapid", StringComparison.OrdinalIgnoreCase);
+    private static bool IsDashboardRating(string speed) => speed.Equals("bullet", StringComparison.OrdinalIgnoreCase) || speed.Equals("blitz", StringComparison.OrdinalIgnoreCase) || speed.Equals("rapid", StringComparison.OrdinalIgnoreCase) || speed.Equals("chess960", StringComparison.OrdinalIgnoreCase);
 
     private static string JoinBotNames(IEnumerable<OnlineBot> bots, string? performance = null) => string.Join(", ", bots.Select(bot => performance is null ? $"{bot.Username} ({bot.Id})" : $"{bot.Username} ({bot.Id}, {FindRating(bot.Ratings, performance)?.ToString() ?? "unrated"})"));
 

@@ -33,7 +33,7 @@ public sealed class ChallengeFilterOptions
     public int? MinRating { get; init; }
     [Range(0, 4000)]
     public int? MaxRating { get; init; }
-    [Range(0, 4000)]
+    [Range(0, int.MaxValue, ErrorMessage = "{0} must be a non-negative integer.")]
     public int? MaxRatingDifference { get; init; }
     public string[] AllowList { get; init; } = [];
     public string[] BlockList { get; init; } = [];
@@ -97,7 +97,7 @@ public sealed class AutoBotChallengeOptions
     public int? MinRating { get; init; }
     [Range(0, 4000)]
     public int? MaxRating { get; init; }
-    [Range(0, 4000)]
+    [Range(0, int.MaxValue, ErrorMessage = "{0} must be a non-negative integer.")]
     public int? MaxRatingDifference { get; init; }
     [ValidateEnumeratedItems]
     public AutoBotChallengeProfileOptions[] Profiles { get; init; } = [];
@@ -120,7 +120,7 @@ public sealed class AutoBotChallengeProfileOptions
     public int? MinRating { get; init; }
     [Range(0, 4000)]
     public int? MaxRating { get; init; }
-    [Range(0, 4000)]
+    [Range(0, int.MaxValue, ErrorMessage = "{0} must be a non-negative integer.")]
     public int? MaxRatingDifference { get; init; }
 }
 

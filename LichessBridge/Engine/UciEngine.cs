@@ -34,6 +34,7 @@ public sealed class UciEngine : IChessEngine
     private Task? infoLoggingTask;
     private long droppedInfoMessages;
     private readonly Dictionary<string, UciOption> advertisedOptions = new(StringComparer.OrdinalIgnoreCase);
+    private ChessStartingPosition startingPosition = ChessStartingPosition.Standard;
     private IReadOnlyList<ChessMove> currentPosition = [];
     private IReadOnlyList<ChessMove> searchPosition = [];
     private UciSearchInfo searchInfo = new();
@@ -65,6 +66,7 @@ public sealed class UciEngine : IChessEngine
     }
 
     public bool IsRunning => transport.IsRunning && isUnusable is false;
+    public bool SupportsChess960 => advertisedOptions.TryGetValue("UCI_Chess960", out var option) && option.Type is "check";
     public event Action<EngineAnalysis>? AnalysisUpdated;
     public event Action<EngineSearchStatus>? SearchStatusUpdated;
     public event Action<string>? HintUpdated;
@@ -111,6 +113,23 @@ public sealed class UciEngine : IChessEngine
         logger.LogInformation("UCI engine initialized with {OptionCount} advertised options; pondering={Ponder}", advertisedOptions.Count, options.Ponder);
     }
 
+    public void ConfigureGame(ChessStartingPosition position)
+    {
+        EnsureRunning();
+
+        if (position.IsChess960 && SupportsChess960 is false)
+        {
+            throw new NotSupportedException("The UCI engine does not advertise UCI_Chess960.");
+        }
+
+        if (isGameInitialized && position != startingPosition)
+        {
+            throw new InvalidDataException("The starting position changed after the game was initialized.");
+        }
+
+        startingPosition = position;
+    }
+
     public async Task SetPositionAsync(IReadOnlyList<ChessMove> moves, int initialSeconds, int incrementSeconds, CancellationToken cancellationToken)
     {
         EnsureRunning();
@@ -130,6 +149,11 @@ public sealed class UciEngine : IChessEngine
 
         if (isGameInitialized is false)
         {
+            if (SupportsChess960)
+            {
+                await SendAsync(advertisedOptions["UCI_Chess960"].FormatCommand(startingPosition.IsChess960 ? "true" : "false"), cancellationToken);
+            }
+
             await SendAsync("ucinewgame", cancellationToken);
 
             if (advertisedOptions.TryGetValue("Alarm Game Ratings", out var ratingsOption))
@@ -172,7 +196,7 @@ public sealed class UciEngine : IChessEngine
         }
 
         lastClock = clock;
-        engineColor ??= currentPosition.Count % 2 is 0 ? ChessColor.Black : ChessColor.White;
+        engineColor ??= startingPosition.TurnAtPly(currentPosition.Count + 1);
 
         if (predictedMove is { } prediction)
         {
@@ -471,7 +495,12 @@ public sealed class UciEngine : IChessEngine
         }
     }
 
-    private Task SendPositionAsync(IReadOnlyList<ChessMove> moves, CancellationToken cancellationToken) => SendAsync(moves.Count is 0 ? "position startpos" : $"position startpos moves {string.Join(' ', moves.Select(move => move.Value))}", cancellationToken);
+    private Task SendPositionAsync(IReadOnlyList<ChessMove> moves, CancellationToken cancellationToken)
+    {
+        var root = startingPosition.IsChess960 ? $"position fen {startingPosition.Fen}" : "position startpos";
+
+        return SendAsync(moves.Count is 0 ? root : $"{root} moves {string.Join(' ', moves.Select(move => move.Value))}", cancellationToken);
+    }
 
     private string FormatGo(ChessClock clock, bool ponder)
     {
@@ -551,11 +580,11 @@ public sealed class UciEngine : IChessEngine
     private void StartSearchStatus(IReadOnlyList<ChessMove> position)
     {
         var generation = Interlocked.Increment(ref searchGeneration);
-        var rootColor = position.Count % 2 is 0 ? ChessColor.White : ChessColor.Black;
+        var rootColor = startingPosition.TurnAtPly(position.Count);
         Volatile.Write(ref analysisSign, rootColor == engineColor ? 1 : -1);
         Volatile.Write(ref searchInfo, new UciSearchInfo());
 
-        if (outputPolicy?.IsQuiet is true)
+        if (startingPosition.IsChess960 || outputPolicy?.IsQuiet is true)
         {
             Volatile.Write(ref legalMoveCount, null);
 

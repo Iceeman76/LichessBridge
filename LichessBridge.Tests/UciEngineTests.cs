@@ -435,6 +435,30 @@ public sealed class UciEngineTests
         });
     }
 
+    [Test]
+    public async Task SetsStandardModeWhenEngineAdvertisesChess960()
+    {
+        var settings = new UciTestSettings { Options = ["option name UCI_Chess960 type check default true"] };
+        await using var process = new EngineProcess(uci: settings);
+        await using var engine = process.CreateEngine(CreateOptions(process));
+        await engine.StartAsync(CancellationToken.None);
+        await engine.SetPositionAsync([], 60, 0, CancellationToken.None);
+        await engine.GetMoveAsync(ChessColor.White, new ChessClock(60_000, 60_000), CancellationToken.None);
+
+        Assert.That(process.Commands.Take(6), Is.EqualTo(new[] { "uci", "isready", "setoption name UCI_Chess960 value false", "ucinewgame", "isready", "position startpos" }));
+    }
+
+    [Test]
+    public async Task RejectsChess960WhenEngineLacksTheOption()
+    {
+        await using var process = new EngineProcess(uci: new UciTestSettings());
+        await using var engine = process.CreateEngine(CreateOptions(process));
+        await engine.StartAsync(CancellationToken.None);
+        var position = new ChessStartingPosition("5kr1/8/8/8/8/8/8/5KR1 w Gg - 0 1", true);
+
+        Assert.That(() => engine.ConfigureGame(position), Throws.TypeOf<NotSupportedException>());
+    }
+
     [TestCase(1910, 2050, "1-0")]
     [TestCase(0, 2050, "1/2-1/2")]
     public async Task SendsAdvertisedAlarmGameRatingsAndResult(int engineRating, int opponentRating, string result)

@@ -376,6 +376,50 @@ public sealed class GameControllerTests
     }
 
     [Test]
+    public async Task PlaysChess960ThroughUciWithCastlingPonderingAndExperienceOptions()
+    {
+        const string fen = "5kr1/pppppppp/8/8/8/8/PPPPPPPP/5KR1 b Gg - 0 1";
+        var game = CreateFullGame(initialFen: fen, state: CreateState(["f8g8"], 300_000, 299_000)) with
+        {
+            Variant = "chess960",
+            Speed = "blitz",
+            BlackRating = 2050
+        };
+        var lichess = new FakeLichessClient([game, new GameStateEvent(CreateState(["f8g8", "f1g1"], 300_000, 299_000))])
+        {
+            ReconnectedEvents =
+            [
+                game with { State = CreateState(["f8g8", "f1g1", "g8h8"], 300_000, 298_000) },
+                new GameStateEvent(CreateState(["f8g8", "f1g1", "g8h8", "a2a3"], 299_000, 298_000, "resign", ChessColor.White))
+            ]
+        };
+        var settings = new UciTestSettings
+        {
+            Options = ["option name UCI_Chess960 type check default false", "option name Alarm Game Ratings type string default 0 0", "option name Alarm Game Result type string default <empty>"],
+            BestMoves = ["bestmove f1g1 ponder g8h8", "bestmove a2a3"]
+        };
+        await using var process = new EngineProcess(uci: settings);
+        var engine = process.CreateEngine(new EngineOptions { Path = process.ExecutablePath, Protocol = EngineProtocol.Uci, Ponder = true });
+        var account = CreateAccount() with { Ratings = [new LichessRating("blitz", 1500), new LichessRating("chess960", 2000)] };
+        var display = new RecordingStatusDisplay();
+        var controller = CreateController(lichess, engine, statusDisplay: display);
+
+        await controller.PlayAsync("game", account, CancellationToken.None);
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(lichess.StreamCount, Is.EqualTo(2));
+            Assert.That(lichess.PlayedMoves.Select(move => move.Value), Is.EqualTo(new[] { "f1g1", "a2a3" }));
+            Assert.That(process.Commands.Take(6), Is.EqualTo(new[] { "uci", "isready", "setoption name UCI_Chess960 value true", "ucinewgame", "setoption name Alarm Game Ratings value 2000 2050", "isready" }));
+            Assert.That(process.Commands.Where(command => command.StartsWith("position ", StringComparison.Ordinal)), Is.EqualTo(new[] { $"position fen {fen} moves f8g8", $"position fen {fen} moves f8g8 f1g1 g8h8" }));
+            Assert.That(process.Commands, Does.Contain("ponderhit").And.Contain("setoption name Alarm Game Result value 1-0"));
+            Assert.That(display.Games[0].ActiveColor, Is.EqualTo(ChessColor.White));
+            Assert.That(display.Games[0].WhiteRating, Is.EqualTo(2000));
+            Assert.That(display.Games[0].LastMove, Is.EqualTo("1. ...f8g8"));
+        });
+    }
+
+    [Test]
     public async Task RejectsNonStandardStartingPosition()
     {
         var lichess = new FakeLichessClient([CreateFullGame(initialFen: "8/8/8/8/8/8/8/8 w - - 0 1")]);

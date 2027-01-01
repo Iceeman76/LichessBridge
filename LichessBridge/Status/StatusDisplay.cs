@@ -30,4 +30,5 @@ public sealed record StatusHeader(string EngineName, EngineProtocol Protocol, st
 public sealed record GameStatus(string GameId, string Mode, string Speed, string TimeControl, string WhiteName, string? WhiteTitle, int? WhiteRating, string BlackName, string? BlackTitle, int? BlackRating, string LastMove, int WhiteTimeMilliseconds, int BlackTimeMilliseconds, ChessColor? ActiveColor)
 {
     public IReadOnlyList<ChessMove>? MoveHistory { get; init; }
+    public ChessStartingPosition StartingPosition { get; init; } = ChessStartingPosition.Standard;
 }

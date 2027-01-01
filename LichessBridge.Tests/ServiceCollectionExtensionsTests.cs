@@ -91,6 +91,41 @@ public sealed class ServiceCollectionExtensionsTests
         Assert.Throws<OptionsValidationException>(() => _ = provider.GetRequiredService<IOptions<EngineOptions>>().Value);
     }
 
+    [TestCase("Lichess:ChallengeFilter:MaxRatingDifference")]
+    [TestCase("AutoBotChallenge:MaxRatingDifference")]
+    [TestCase("AutoBotChallenge:Profiles:0:MaxRatingDifference")]
+    public void AcceptsLargeRatingDifferencesAndRejectsNegativeValues(string key)
+    {
+        var settings = new Dictionary<string, string?>
+        {
+            ["Lichess:Token"] = "test-token",
+            ["AutoBotChallenge:Profiles:0:Name"] = "Chess960",
+            ["AutoBotChallenge:Profiles:0:Variant"] = "chess960",
+            [key] = "30000"
+        };
+
+        Assert.That(ReadDifference(), Is.EqualTo(30_000));
+
+        settings[key] = "-1";
+
+        Assert.That(ReadDifference, Throws.TypeOf<OptionsValidationException>().With.Message.Contains("MaxRatingDifference must be a non-negative integer"));
+
+        int? ReadDifference()
+        {
+            var services = new ServiceCollection();
+            var configuration = new ConfigurationBuilder().AddInMemoryCollection(settings).Build();
+            services.AddLichessBridge(configuration);
+            using var provider = services.BuildServiceProvider();
+
+            return key switch
+            {
+                "Lichess:ChallengeFilter:MaxRatingDifference" => provider.GetRequiredService<IOptions<LichessOptions>>().Value.ChallengeFilter.MaxRatingDifference,
+                "AutoBotChallenge:MaxRatingDifference" => provider.GetRequiredService<IOptions<AutoBotChallengeOptions>>().Value.MaxRatingDifference,
+                _ => provider.GetRequiredService<IOptions<AutoBotChallengeOptions>>().Value.Profiles.Single().MaxRatingDifference
+            };
+        }
+    }
+
     [Test]
     public void UsesExactlyConfiguredChallengeFilterLists()
     {

@@ -168,6 +168,28 @@ public sealed class LichessClientTests
     }
 
     [Test]
+    public async Task PreservesChess960VariantFenAndCastlingCoordinates()
+    {
+        const string fen = "5kr1/pppppppp/8/8/8/8/PPPPPPPP/5KR1 b Gg - 0 1";
+        var body = $$$"""
+            {"type":"gameFull","id":"g1","variant":{"key":"chess960","name":"Chess960"},"rated":true,"speed":"blitz","initialFen":"{{{fen}}}","white":{"id":"alarm-bot"},"black":{"id":"opponent"},"clock":{"initial":300000,"increment":2000},"state":{"moves":"f8g8","wtime":300000,"btime":299000,"status":"started"}}
+            """ + "\n";
+        var handler = new ScriptedHandler(Ndjson(body), Empty());
+        var client = CreateClient(handler);
+        var events = await ReadAllAsync(client.StreamGameAsync("g1", CancellationToken.None));
+        var game = (GameFullEvent)events.Single();
+        await client.PlayMoveAsync("g1", new ChessMove("f1g1"), CancellationToken.None);
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(game.Variant, Is.EqualTo("chess960"));
+            Assert.That(game.InitialFen, Is.EqualTo(fen));
+            Assert.That(game.State.Moves, Is.EqualTo(new[] { new ChessMove("f8g8") }));
+            Assert.That(handler.Requests[1].Path, Is.EqualTo("/api/bot/game/g1/move/f1g1"));
+        });
+    }
+
+    [Test]
     public async Task SendsChallengeMoveAndPgnRequestsWithExpectedContracts()
     {
         var pgnResponse = new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("[Result \"1-0\"]", Encoding.UTF8, "application/x-chess-pgn") };

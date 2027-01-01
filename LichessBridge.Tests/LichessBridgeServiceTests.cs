@@ -359,20 +359,20 @@ public sealed class LichessBridgeServiceTests
     [TestCase(480, 0, "rapid")]
     [TestCase(1499, 0, "rapid")]
     [TestCase(1500, 0, "classical")]
-    public async Task AutomaticallyChallengesOnlyBotMatchingConfiguredRatingLimits(int initialSeconds, int incrementSeconds, string performance)
+    [TestCase(180, 0, "chess960", "chess960")]
+    public async Task AutomaticallyChallengesOnlyBotMatchingConfiguredRatingLimits(int initialSeconds, int incrementSeconds, string performance, string variant = "standard")
     {
         var historyPath = Path.Combine(Path.GetTempPath(), $"auto-bot-challenge-{Guid.NewGuid():N}.json");
-        var blitz = performance;
         var lichess = new ServiceLichessClient([])
         {
-            Account = new LichessAccount("alarm-bot", "AlarmBot") { Ratings = [new LichessRating(blitz, 1700)] },
+            Account = new LichessAccount("alarm-bot", "AlarmBot") { Ratings = [new LichessRating(performance, 1700)] },
             OnlineBots =
             [
-                new OnlineBot("below", "Below") { Ratings = [new LichessRating(blitz, 1400)] },
-                new OnlineBot("above", "Above") { Ratings = [new LichessRating(blitz, 2100)] },
-                new OnlineBot("different", "Different") { Ratings = [new LichessRating(blitz, 1950)] },
+                new OnlineBot("below", "Below") { Ratings = [new LichessRating(performance, 1400)] },
+                new OnlineBot("above", "Above") { Ratings = [new LichessRating(performance, 2100)] },
+                new OnlineBot("different", "Different") { Ratings = [new LichessRating(performance, 1950)] },
                 new OnlineBot("unrated", "Unrated"),
-                new OnlineBot("eligible", "Eligible") { Ratings = [new LichessRating(blitz, 1800)] }
+                new OnlineBot("eligible", "Eligible") { Ratings = [new LichessRating(performance, 1800)] }
             ]
         };
         var options = new AutoBotChallengeOptions
@@ -383,7 +383,7 @@ public sealed class LichessBridgeServiceTests
             MinRating = 1500,
             MaxRating = 2000,
             MaxRatingDifference = 200,
-            Profiles = [new AutoBotChallengeProfileOptions { Enabled = true, Name = "Casual Blitz", InitialSeconds = initialSeconds, IncrementSeconds = incrementSeconds }]
+            Profiles = [new AutoBotChallengeProfileOptions { Enabled = true, Name = "Rating limits", Variant = variant, InitialSeconds = initialSeconds, IncrementSeconds = incrementSeconds }]
         };
         var service = CreateService(lichess, new RecordingGameController(), options);
 
@@ -393,7 +393,7 @@ public sealed class LichessBridgeServiceTests
             await lichess.ChallengeCreated.Task.WaitAsync(TimeSpan.FromSeconds(3));
             await service.StopAsync(CancellationToken.None);
 
-            Assert.That(lichess.CreatedChallenges.Select(challenge => challenge.Username), Is.EqualTo(["Eligible"]));
+            Assert.That(lichess.CreatedChallenges, Is.EqualTo(new[] { ("Eligible", new BotChallengeRequest(false, variant, initialSeconds, incrementSeconds)) }));
         }
         finally
         {
@@ -757,6 +757,115 @@ public sealed class LichessBridgeServiceTests
         Assert.That(restriction.GetProperty("Reason").GetString(), Is.EqualTo($"OpponentBot declined the challenge: {expected}"));
     }
 
+    [TestCase("variant", "chess960", true)]
+    [TestCase("standard", "chess960", true)]
+    [TestCase("later", "chess960", false)]
+    [TestCase("tooFast", "chess960", false)]
+    [TestCase("variant", "standard", false)]
+    public async Task OnlyExplicitChess960VariantDeclinesArePermanent(string reason, string variant, bool permanent)
+    {
+        var history = await RunChallengeHistoryScenarioAsync(followup: new ChallengeEndedEvent("auto-challenge", "declined", reason), variant: variant);
+        var restriction = history.GetProperty("DeclineRestrictions").EnumerateArray().Single();
+
+        Assert.That(restriction.GetProperty("ExpiresAt").GetDateTimeOffset(), Is.EqualTo(permanent ? DateTimeOffset.MaxValue : new DateTimeOffset(2026, 8, 10, 8, 0, 0, TimeSpan.Zero)));
+
+        if (permanent)
+        {
+            Assert.That(restriction.GetProperty("Key").GetString(), Is.EqualTo("opponent|variant|chess960"));
+        }
+    }
+
+    [Test]
+    public async Task RecordsAChess960DeclineBeforeTheChallengeRequestReturns()
+    {
+        var path = Path.Combine(Path.GetTempPath(), $"auto-bot-challenge-{Guid.NewGuid():N}.json");
+        var clock = new FakeTimeProvider();
+        var controller = new AutoChallengeController(true);
+        var response = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var lichess = new ServiceLichessClient([])
+        {
+            OnlineBots = [new OnlineBot("opponent", "OpponentBot")],
+            ChallengeResponse = response.Task
+        };
+        var options = new AutoBotChallengeOptions
+        {
+            Enabled = true,
+            IdleDelaySeconds = 60,
+            AutoChallengeStatePath = path,
+            Profiles = [new AutoBotChallengeProfileOptions { Enabled = true, Name = "Chess960", Variant = "chess960" }]
+        };
+        using var service = CreateService(lichess, new RecordingGameController(), options, timeProvider: clock, autoChallengeController: controller);
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+
+        try
+        {
+            await service.StartAsync(timeout.Token);
+            await lichess.AllEventsRead.Task.WaitAsync(timeout.Token);
+            controller.RequestChallenge();
+            await lichess.ChallengeCreated.Task.WaitAsync(timeout.Token);
+            await lichess.AdditionalEvents.Writer.WriteAsync(new ChallengeEvent(new LichessChallenge("fast", "AlarmBot", false, "chess960", "blitz", "alarm-bot", "OpponentBot")), timeout.Token);
+            await lichess.AdditionalEvents.Writer.WriteAsync(new ChallengeEndedEvent("fast", "declined", "variant"), timeout.Token);
+            await WaitForFileAsync(path);
+            using var history = JsonDocument.Parse(await File.ReadAllTextAsync(path, timeout.Token));
+
+            Assert.Multiple(() =>
+            {
+                Assert.That(history.RootElement.GetProperty("DeclineRestrictions")[0].GetProperty("ExpiresAt").GetDateTimeOffset(), Is.EqualTo(DateTimeOffset.MaxValue));
+                Assert.That(history.RootElement.GetProperty("OpponentCooldowns").GetArrayLength(), Is.Zero);
+            });
+        }
+        finally
+        {
+            response.TrySetResult("fast");
+            await service.StopAsync(CancellationToken.None);
+            File.Delete(path);
+        }
+    }
+
+    [TestCase(false)]
+    [TestCase(true)]
+    public async Task RestartSkipsChess960ProfilesForADeniedBotAndStillChallengesInStandard(bool legacyRestriction)
+    {
+        var historyPath = Path.Combine(Path.GetTempPath(), $"auto-bot-challenge-{Guid.NewGuid():N}.json");
+        var savedHistory = legacyRestriction
+            ? """{"OpponentCooldowns":[],"DeclineRestrictions":[{"Key":"opponent|variant|chess960","ExpiresAt":"2026-08-10T08:00:00Z"}]}"""
+            : (await RunChallengeHistoryScenarioAsync(followup: new ChallengeEndedEvent("auto-challenge", "declined", "variant"), variant: "chess960")).GetRawText();
+
+        await File.WriteAllTextAsync(historyPath, savedHistory);
+        var clock = new FakeTimeProvider(new DateTimeOffset(2027, 8, 10, 8, 0, 0, TimeSpan.Zero));
+        var controller = new AutoChallengeController(true);
+        var lichess = new ServiceLichessClient([]) { OnlineBots = [new OnlineBot("opponent", "OpponentBot")] };
+        var options = new AutoBotChallengeOptions
+        {
+            Enabled = true,
+            IdleDelaySeconds = 60,
+            AutoChallengeStatePath = historyPath,
+            Profiles =
+            [
+                new AutoBotChallengeProfileOptions { Enabled = true, Name = "Chess960 Bullet", Variant = "chess960", InitialSeconds = 60 },
+                new AutoBotChallengeProfileOptions { Enabled = true, Name = "Chess960 Rapid", Variant = "chess960", InitialSeconds = 600 },
+                new AutoBotChallengeProfileOptions { Enabled = true, Name = "Standard", Variant = "standard" }
+            ]
+        };
+        using var service = CreateService(lichess, new RecordingGameController(), options, timeProvider: clock, autoChallengeController: controller);
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+
+        try
+        {
+            await service.StartAsync(timeout.Token);
+            await lichess.AllEventsRead.Task.WaitAsync(timeout.Token);
+            controller.RequestChallenge();
+            await lichess.ChallengeCreated.Task.WaitAsync(timeout.Token);
+
+            Assert.That(lichess.CreatedChallenges.Single().Challenge.Variant, Is.EqualTo("standard"));
+        }
+        finally
+        {
+            await service.StopAsync(CancellationToken.None);
+            File.Delete(historyPath);
+        }
+    }
+
     [TestCase("Challenges from bots are not accepted", "2026-08-10T08:00:00Z")]
     [TestCase("Please wait until 2026-08-10T06:39:44.221Z to challenge them.", "2026-08-10T06:39:44.221Z")]
     public async Task PersistsChallengeRejectionExpiry(string reason, string expectedExpiry)
@@ -780,7 +889,7 @@ public sealed class LichessBridgeServiceTests
         });
     }
 
-    private static async Task<JsonElement> RunChallengeHistoryScenarioAsync(string? rejection = null, AccountEvent? followup = null, GameCompletion? completion = null)
+    private static async Task<JsonElement> RunChallengeHistoryScenarioAsync(string? rejection = null, AccountEvent? followup = null, GameCompletion? completion = null, string variant = "standard")
     {
         var historyPath = Path.Combine(Path.GetTempPath(), $"auto-bot-challenge-{Guid.NewGuid():N}.json");
         var timeProvider = new FakeTimeProvider(new DateTimeOffset(2026, 8, 9, 22, 0, 0, TimeSpan.FromHours(2)));
@@ -796,7 +905,7 @@ public sealed class LichessBridgeServiceTests
             IdleDelaySeconds = 60,
             DeclineHistoryRetentionHours = 12,
             AutoChallengeStatePath = historyPath,
-            Profiles = [new AutoBotChallengeProfileOptions { Enabled = true, Name = "Rated Blitz", Mode = "rated" }]
+            Profiles = [new AutoBotChallengeProfileOptions { Enabled = true, Name = "Rated Blitz", Mode = "rated", Variant = variant }]
         };
         using var service = CreateService(lichess, new RecordingGameController { Completion = completion ?? new GameCompletion() }, options, timeProvider: timeProvider, autoChallengeController: controller);
         using var cancellation = new CancellationTokenSource(TimeSpan.FromSeconds(5));
@@ -901,6 +1010,7 @@ public sealed class LichessBridgeServiceTests
         public TaskCompletionSource ChallengeCreated { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public TaskCompletionSource TwoChallengesCreated { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public Exception? ChallengeException { get; init; }
+        public Task<string>? ChallengeResponse { get; init; }
         public Func<CancellationToken, Task<LichessAccount>>? AccountRequest { get; init; }
 
         public Task<LichessAccount> GetAccountAsync(CancellationToken cancellationToken) => AccountRequest is not null ? AccountRequest(cancellationToken) : Task.FromResult(AccountResponses is { Count: > 0 } ? AccountResponses.Dequeue() : Account);
@@ -983,7 +1093,7 @@ public sealed class LichessBridgeServiceTests
                 return Task.FromException<string>(ChallengeException);
             }
 
-            return Task.FromResult("auto-challenge");
+            return ChallengeResponse?.WaitAsync(cancellationToken) ?? Task.FromResult("auto-challenge");
         }
 
         public Task CancelChallengeAsync(string challengeId, CancellationToken cancellationToken) => Task.CompletedTask;

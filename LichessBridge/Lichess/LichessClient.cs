@@ -564,7 +564,10 @@ public sealed class LichessClient(HttpClient httpClient, IOptions<LichessOptions
         var black = root.GetProperty("black");
         var clock = root.GetProperty("clock");
 
-        return new GameFullEvent(RequiredString(root, "id"), PlayerId(white), PlayerName(white), PlayerId(black), PlayerName(black), OptionalString(root, "initialFen") ?? "startpos", MillisecondsToSeconds(clock.GetProperty("initial").GetInt32()), MillisecondsToSeconds(clock.GetProperty("increment").GetInt32()), ParseGameState(root.GetProperty("state")), OptionalBoolean(root, "rated"), OptionalString(root, "speed") ?? "unknown", OptionalInt32(white, "rating"), OptionalInt32(black, "rating"), OptionalString(white, "title"), OptionalString(black, "title"));
+        return new GameFullEvent(RequiredString(root, "id"), PlayerId(white), PlayerName(white), PlayerId(black), PlayerName(black), OptionalString(root, "initialFen") ?? "startpos", MillisecondsToSeconds(clock.GetProperty("initial").GetInt32()), MillisecondsToSeconds(clock.GetProperty("increment").GetInt32()), ParseGameState(root.GetProperty("state")), OptionalBoolean(root, "rated"), OptionalString(root, "speed") ?? "unknown", OptionalInt32(white, "rating"), OptionalInt32(black, "rating"), OptionalString(white, "title"), OptionalString(black, "title"))
+        {
+            Variant = root.TryGetProperty("variant", out var variant) ? RequiredString(variant, "key") : "standard"
+        };
     }
 
     private static string PlayerId(JsonElement player) =>

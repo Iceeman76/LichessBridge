@@ -12,6 +12,26 @@ namespace DotNetLab.LichessBridge.Tests;
 
 public sealed class ConsoleStatusDisplayTests
 {
+    [TestCase("bbqnnrkr/pppppppp/8/8/8/8/PPPPPPPP/BBQNNRKR w HFhf - 0 1", "Chess960 #0 Blitz")]
+    [TestCase("5kr1/pppppppp/8/8/8/8/PPPPPPPP/5KR1 b Gg - 0 1", "Chess960 Blitz")]
+    public async Task DisplaysChess960StartFenAndAvailableNumber(string fen, string gameLabel)
+    {
+        var policy = new ConsoleOutputPolicy(Options.Create(new ConsoleOutputOptions { ConsoleQuietBelowMilliseconds = 0 }), TimeProvider.System);
+        using var output = new RecordingWriter();
+        var console = CreateConsole(output);
+        console.Profile.Width = 80;
+        using var display = new ConsoleStatusDisplay(policy, console);
+        display.ShowGame(CreateGame() with { StartingPosition = new ChessStartingPosition(fen, true) });
+
+        await WaitForOutputAsync(output, fen);
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(output.Text, Does.Contain("Start FEN"));
+            Assert.That(output.Text, Does.Contain(gameLabel));
+        });
+    }
+
     [Test]
     public async Task RefreshesNetworkMeasurementsWhileIdleAndDisplaysThemAsText()
     {

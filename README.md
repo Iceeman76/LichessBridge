@@ -133,6 +133,29 @@ For example:
 
 The bridge declines challenges that do not satisfy these rules and remains available for the next eligible challenge.
 
+## Chess960
+
+Set the engine path to a Chess960-capable Alarm build and use these settings in `Bridge/appsettings.json` or `appsettings.Local.json`.
+
+```json
+{
+  "Engine": {
+    "Protocol": "Uci"
+  },
+  "Lichess": {
+    "ChallengeFilter": {
+      "Variants": ["standard", "chess960"]
+    }
+  }
+}
+```
+
+For WinBoard, use a Chess960-capable build of Alarm and set `Engine:Protocol` to `WinBoard`. The bridge requires the engine to advertise `fischerandom` and `setboard`.
+
+To send automatic Chess960 challenges, turn on `AutoBotChallenge:Enabled` and enable the `Chess960 Blitz` profile included in `Bridge/appsettings.json`. The usual mode, opponent, and time control filters still apply to incoming challenges.
+
+The bridge sets the engine's variant from the Lichess game stream and sends the original FEN with the full move history on every search, including pondering and reconnection. Chess960 rating filters use the Chess960 rating, while speed filters still use the clock category. The live game panel shows Chess960, its Scharnagl start number (0–959) when available, and the original start FEN. Chess960 moves are displayed in UCI coordinates. The exported PGN comes from Lichess. Alarm receives game ratings and results through its advertised UCI options, so its `ExperienceFile` can learn from completed games in `SelfLearning` mode.
+
 ## Automatic bot challenges
 
 The optional `AutoBotChallenge` feature finds eligible online bots and challenges them after the bridge has been idle. It supports multiple time-control profiles, rating filters, allowlists and blocklists, opponent cooldowns, and remembered decline restrictions.
@@ -154,7 +177,7 @@ It is disabled by default. To use it, set `AutoBotChallenge:Enabled` to `true` i
 | `BlockList` | Bot usernames or IDs that must never be challenged. |
 | `MinRating` | Optional minimum opponent rating. Use `null` for no minimum. |
 | `MaxRating` | Optional maximum opponent rating. Use `null` for no maximum. |
-| `MaxRatingDifference` | Optional maximum difference between your bot's rating and the opponent's rating. |
+| `MaxRatingDifference` | Optional non-negative maximum difference between your bot's rating and the opponent's rating. |
 | `Profiles` | One or more time-control and game-mode profiles, described below. |
 
 > [!WARNING]
@@ -174,7 +197,7 @@ LichessBridge rotates between the enabled profiles when looking for opponents. E
 | `IncrementSeconds` | Increment added after each move, in seconds. |
 | `MinRating` | Optional profile-specific minimum rating. Overrides the top-level value when set. |
 | `MaxRating` | Optional profile-specific maximum rating. Overrides the top-level value when set. |
-| `MaxRatingDifference` | Optional profile-specific maximum rating difference. Overrides the top-level value when set. |
+| `MaxRatingDifference` | Optional non-negative maximum rating difference for this profile. Overrides the top-level value when set. |
 
 The bridge tracks HTTP 429 cooldowns separately for each API operation. A cooldown for creating outgoing challenges does not delay accepting incoming challenges, opening game streams, or submitting moves. An operation that receives HTTP 429 still observes its own cooldown, including the server's `Retry-After` value.
 
@@ -189,7 +212,8 @@ The history prevents the bridge from repeatedly sending challenges that are unli
 - After a bot is challenged, that opponent enters a cooldown for `OpponentCooldownMinutes`.
 - If a bot declines because of the time control, only that specific profile is avoided for that bot.
 - If a bot declines rated or casual games, that mode is avoided for that bot.
-- If a bot declines the requested variant, that variant is avoided for that bot.
+- If a bot explicitly declines the variant of a Chess960 challenge, the bridge permanently skips Chess960 challenges to that bot. The restriction applies across Chess960 profiles and survives restarts. An existing Chess960 variant restriction in the history file becomes permanent on load.
+- If a bot declines another variant, the bridge avoids that variant for the configured retention period.
 - Other declines and API rejections temporarily exclude the opponent altogether.
 - Decline restrictions normally remain active for `DeclineHistoryRetentionHours`. If Lichess supplies a specific expiry time for a rejection, the bridge uses that time instead.
 

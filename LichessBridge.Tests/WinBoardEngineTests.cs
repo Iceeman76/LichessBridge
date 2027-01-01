@@ -8,6 +8,25 @@ namespace DotNetLab.LichessBridge.Tests;
 
 public sealed class WinBoardEngineTests
 {
+    [Test]
+    public async Task ReplaysAndReceivesChess960CastlingThroughWinBoard()
+    {
+        const string fen = "1r3kr1/pppppppp/8/8/8/8/PPPPPPPP/1R3KR1 w KQkq - 0 1";
+        await using var process = new EngineProcess("move O-O-O", "feature myname=\"Fake\" san=1 usermove=1 setboard=1 variants=\"normal,fischerandom\" done=1");
+        await using var engine = process.CreateEngine();
+        await engine.StartAsync(CancellationToken.None);
+        engine.ConfigureGame(new ChessStartingPosition(fen, true));
+        await engine.SetPositionAsync([new ChessMove("f1g1")], 60, 2, CancellationToken.None);
+        var move = await engine.GetMoveAsync(ChessColor.Black, new ChessClock(60_000, 60_000), CancellationToken.None);
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(engine.SupportsChess960, Is.True);
+            Assert.That(process.Commands, Does.Contain("variant fischerandom").And.Contain($"setboard {fen}").And.Contain("usermove O-O"));
+            Assert.That(move.Value, Is.EqualTo("f8b8"));
+        });
+    }
+
     [TestCase(false)]
     [TestCase(true)]
     public async Task StopsAndDisposesEngineAfterPollingFailure(bool stopBeforeDisposing)

@@ -343,15 +343,19 @@ public sealed class GameController(ILichessClient lichess, IChessEngineFactory e
 
         if (streamEvent is GameFullEvent game)
         {
-            UpdateConsoleClock(gameId, GetBotColor(game, account.Id), game.State, streamEvent.ReceivedTimestamp);
+            var startingPosition = GetStartingPosition(game);
+            engine.ConfigureGame(startingPosition);
+            session.StartingPosition = startingPosition;
+            UpdateConsoleClock(gameId, GetBotColor(game, account.Id), startingPosition, game.State, streamEvent.ReceivedTimestamp);
             StartGame(gameId, account, session, game);
 
-            if (game.WhiteRating is not null || game.BlackRating is not null)
+            if (game.IsChess960 || game.WhiteRating is not null || game.BlackRating is not null)
             {
                 var enginePlaysWhite = GetBotColor(game, account.Id) == ChessColor.White;
                 var engineRating = enginePlaysWhite ? game.WhiteRating : game.BlackRating;
                 var opponentRating = enginePlaysWhite ? game.BlackRating : game.WhiteRating;
-                await engine.SetRatingsAsync(engineRating ?? 0, opponentRating ?? 0, cancellationToken);
+                var accountRating = game.IsChess960 ? FindAccountRating(game, account) : null;
+                await engine.SetRatingsAsync(engineRating ?? accountRating ?? 0, opponentRating ?? 0, cancellationToken);
             }
 
             await SendChatMessageAsync(gameId, chatOptions.Value.StartMessage, session.StartMessageSent, cancellationToken);
@@ -374,7 +378,7 @@ public sealed class GameController(ILichessClient lichess, IChessEngineFactory e
 
         if (streamEvent is not GameFullEvent)
         {
-            UpdateConsoleClock(gameId, botColor, gameState, streamEvent.ReceivedTimestamp);
+            UpdateConsoleClock(gameId, botColor, session.StartingPosition, gameState, streamEvent.ReceivedTimestamp);
         }
 
         foreach (var measurement in session.ClockTracker.Observe(gameState))
@@ -383,14 +387,14 @@ public sealed class GameController(ILichessClient lichess, IChessEngineFactory e
             logger.LogDebug("ServerClock GameId={GameId} Ply={Ply} Move={Move} CorrelationId={CorrelationId} UpdateUtc={UpdateUtc:O} ObservedPly={ObservedPly} ServerConsumedMs={ServerConsumedMs} BeforeMs={BeforeMs} AfterMs={AfterMs} IncrementMs={IncrementMs} WhiteMs={WhiteMs} BlackMs={BlackMs} WhiteIncrementMs={WhiteIncrementMs} BlackIncrementMs={BlackIncrementMs}", gameId, measurement.Ply, measurement.Move, measurement.CorrelationId, streamEvent.ReceivedUtc, measurement.ObservedPly, measurement.ConsumedMilliseconds, measurement.BeforeMilliseconds, measurement.AfterMilliseconds, measurement.IncrementMilliseconds, gameState.WhiteTimeMilliseconds, gameState.BlackTimeMilliseconds, gameState.WhiteIncrementMilliseconds ?? session.Game.IncrementSeconds * 1000, gameState.BlackIncrementMilliseconds ?? session.Game.IncrementSeconds * 1000);
         }
 
-        if (HasOpponentMoved(gameState.Moves, botColor))
+        if (HasOpponentMoved(session.StartingPosition, gameState.Moves, botColor))
         {
             session.FirstMoveDeadline = null;
         }
 
-        LogNewMoves(gameState.Moves, session.LastSeenPly, botColor);
+        LogNewMoves(gameState.Moves, session.LastSeenPly, botColor, session.StartingPosition);
         session.LastSeenPly = Math.Max(session.LastSeenPly, gameState.Moves.Count);
-        statusDisplay.ShowGame(CreateGameStatus(session.Game, gameState, account, botColor));
+        statusDisplay.ShowGame(CreateGameStatus(session.Game, gameState, account, botColor, session.StartingPosition));
 
         if (gameState.IsFinished)
         {
@@ -410,15 +414,14 @@ public sealed class GameController(ILichessClient lichess, IChessEngineFactory e
         }
     }
 
-    private void UpdateConsoleClock(string gameId, ChessColor botColor, GameState state, long receivedTimestamp)
+    private void UpdateConsoleClock(string gameId, ChessColor botColor, ChessStartingPosition startingPosition, GameState state, long receivedTimestamp)
     {
-        var activeColor = state.IsFinished ? (ChessColor?)null : state.Moves.Count % 2 is 0 ? ChessColor.White : ChessColor.Black;
+        var activeColor = state.IsFinished ? (ChessColor?)null : startingPosition.TurnAtPly(state.Moves.Count);
         statusDisplay.UpdateClock(new GameClockStatus(gameId, botColor, new ChessClock(state.WhiteTimeMilliseconds, state.BlackTimeMilliseconds), activeColor, state.IsFinished) { ReceivedAgo = Stopwatch.GetElapsedTime(receivedTimestamp) });
     }
 
     private void StartGame(string gameId, LichessAccount account, GameSession session, GameFullEvent game)
     {
-        ValidateGame(game);
         session.Game = game;
         var botColor = GetBotColor(game, account.Id);
         var opponent = botColor == ChessColor.White ? game.BlackName : game.WhiteName;
@@ -430,7 +433,7 @@ public sealed class GameController(ILichessClient lichess, IChessEngineFactory e
     private async Task PlayMoveIfRequiredAsync(string gameId, LichessAccount account, IChessEngine engine, GameSession session, GameState gameState, ChessColor botColor, GameStreamEvent streamEvent, CancellationToken gameFinishedToken, CancellationToken cancellationToken)
     {
         var game = session.Game ?? throw new InvalidOperationException("The game metadata has not been loaded.");
-        var botToMove = gameState.Moves.Count % 2 == (botColor == ChessColor.White ? 0 : 1);
+        var botToMove = session.StartingPosition.TurnAtPly(gameState.Moves.Count) == botColor;
 
         if (botToMove is false)
         {
@@ -605,11 +608,11 @@ public sealed class GameController(ILichessClient lichess, IChessEngineFactory e
         }
     }
 
-    private void LogNewMoves(IReadOnlyList<ChessMove> moves, int firstPly, ChessColor botColor)
+    private void LogNewMoves(IReadOnlyList<ChessMove> moves, int firstPly, ChessColor botColor, ChessStartingPosition startingPosition)
     {
         for (var ply = firstPly; ply < moves.Count; ply++)
         {
-            var color = ply % 2 == 0 ? ChessColor.White : ChessColor.Black;
+            var color = startingPosition.TurnAtPly(ply);
             var player = color == botColor ? "Engine" : "Opponent";
             logger.LogInformation("{Player}: {Move}", player, moves[ply]);
         }
@@ -639,12 +642,12 @@ public sealed class GameController(ILichessClient lichess, IChessEngineFactory e
 
     private void StartOpponentFirstMoveTimeout(GameSession session, IReadOnlyList<ChessMove> moves, ChessColor botColor)
     {
-        if (gamesOptions.Value.AbortIfNoMoveSeconds == 0 || HasOpponentMoved(moves, botColor))
+        if (gamesOptions.Value.AbortIfNoMoveSeconds == 0 || HasOpponentMoved(session.StartingPosition, moves, botColor))
         {
             return;
         }
 
-        var opponentToMove = (moves.Count % 2 == (botColor == ChessColor.White ? 0 : 1)) is false;
+        var opponentToMove = (session.StartingPosition.TurnAtPly(moves.Count) == botColor) is false;
 
         if (opponentToMove)
         {
@@ -652,19 +655,26 @@ public sealed class GameController(ILichessClient lichess, IChessEngineFactory e
         }
     }
 
-    private static bool HasOpponentMoved(IReadOnlyList<ChessMove> moves, ChessColor botColor) => botColor == ChessColor.White ? moves.Count >= 2 : moves.Count >= 1;
+    private static bool HasOpponentMoved(ChessStartingPosition position, IReadOnlyList<ChessMove> moves, ChessColor botColor) => moves.Count >= (position.FirstTurn == botColor ? 2 : 1);
 
-    private static void ValidateGame(GameFullEvent game)
+    private static ChessStartingPosition GetStartingPosition(GameFullEvent game)
     {
-        if (string.Equals(game.InitialFen, "startpos", StringComparison.OrdinalIgnoreCase) is false)
+        if (game.IsChess960)
         {
-            throw new NotSupportedException("The MVP supports only the standard starting position.");
+            return new ChessStartingPosition(game.InitialFen, true);
         }
+
+        if (game.Variant.Equals("standard", StringComparison.OrdinalIgnoreCase) && game.InitialFen.Equals("startpos", StringComparison.OrdinalIgnoreCase))
+        {
+            return ChessStartingPosition.Standard;
+        }
+
+        throw new NotSupportedException($"Unsupported variant or starting position for game '{game.GameId}'.");
     }
 
     private static GameResult CreateResult(GameState state)
     {
-        var result = state.Winner switch
+        var result = state.Status is "aborted" or "noStart" ? "*" : state.Winner switch
         {
             ChessColor.White => "1-0",
             ChessColor.Black => "0-1",
@@ -694,21 +704,29 @@ public sealed class GameController(ILichessClient lichess, IChessEngineFactory e
         return string.Create(CultureInfo.InvariantCulture, $"{initial}+{incrementSeconds}");
     }
 
-    private static GameStatus CreateGameStatus(GameFullEvent game, GameState state, LichessAccount account, ChessColor botColor)
+    private static GameStatus CreateGameStatus(GameFullEvent game, GameState state, LichessAccount account, ChessColor botColor, ChessStartingPosition startingPosition)
     {
-        var accountRating = account.Ratings.FirstOrDefault(rating => rating.Speed.Equals(game.Speed, StringComparison.OrdinalIgnoreCase))?.Rating;
+        var accountRating = FindAccountRating(game, account);
         var whiteRating = botColor == ChessColor.White ? game.WhiteRating ?? accountRating : game.WhiteRating;
         var blackRating = botColor == ChessColor.Black ? game.BlackRating ?? accountRating : game.BlackRating;
 
-        var activeColor = state.IsFinished ? (ChessColor?)null : state.Moves.Count % 2 is 0 ? ChessColor.White : ChessColor.Black;
+        var activeColor = state.IsFinished ? (ChessColor?)null : startingPosition.TurnAtPly(state.Moves.Count);
 
-        return new GameStatus(game.GameId, game.Rated ? "rated" : "casual", game.Speed, FormatTimeControl(game.InitialSeconds, game.IncrementSeconds), game.WhiteName, game.WhiteTitle, whiteRating, game.BlackName, game.BlackTitle, blackRating, state.Moves.Count is 0 ? "-" : state.Moves[^1].Value, state.WhiteTimeMilliseconds, state.BlackTimeMilliseconds, activeColor) { MoveHistory = state.Moves };
+        return new GameStatus(game.GameId, game.Rated ? "rated" : "casual", game.Speed, FormatTimeControl(game.InitialSeconds, game.IncrementSeconds), game.WhiteName, game.WhiteTitle, whiteRating, game.BlackName, game.BlackTitle, blackRating, state.Moves.Count is 0 ? "-" : state.Moves[^1].Value, state.WhiteTimeMilliseconds, state.BlackTimeMilliseconds, activeColor) { MoveHistory = state.Moves, StartingPosition = startingPosition };
+    }
+
+    private static int? FindAccountRating(GameFullEvent game, LichessAccount account)
+    {
+        var performance = game.IsChess960 ? "chess960" : game.Speed;
+
+        return account.Ratings.FirstOrDefault(rating => rating.Speed.Equals(performance, StringComparison.OrdinalIgnoreCase))?.Rating;
     }
 
     private sealed class GameSession
     {
         public ServerClockTracker ClockTracker { get; } = new();
         public GameFullEvent? Game { get; set; }
+        public ChessStartingPosition StartingPosition { get; set; } = ChessStartingPosition.Standard;
         public string OpponentName { get; set; } = "unknown opponent";
         public GameResult? Result { get; set; }
         public int LastActedPly { get; set; } = -1;

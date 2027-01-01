@@ -361,7 +361,7 @@ public sealed class ConsoleStatusDisplay : IStatusDisplay, IDisposable
         filters.AddColumn();
         filters.AddRow("[grey]CHALLENGES[/]", string.Empty);
         filters.AddRow(new Markup("[grey]Mode[/]"), FormatCheckboxes(currentHeader.Modes, ["casual", "rated"]));
-        filters.AddRow(new Markup("[grey]Variant[/]"), FormatCheckboxes(currentHeader.Variants, ["standard"]));
+        filters.AddRow(new Markup("[grey]Variant[/]"), FormatCheckboxes(currentHeader.Variants, ["standard", "chess960"]));
         filters.AddRow(new Markup("[grey]Speed[/]"), FormatCheckboxes(currentHeader.Speeds, ["bullet", "blitz", "rapid"]));
         filters.AddEmptyRow();
         filters.AddRow("[grey]OPPONENTS[/]", string.Empty);
@@ -455,7 +455,21 @@ public sealed class ConsoleStatusDisplay : IStatusDisplay, IDisposable
         var grid = new Grid();
         grid.AddColumn();
         grid.AddColumn();
-        grid.AddRow("[grey]Game[/]", $"[bold]{Escape(FormatSpeed(currentGame.Mode))} {Escape(FormatSpeed(currentGame.Speed))}[/]  [#d69e2e]{Escape(currentGame.TimeControl)}[/]");
+        var startingPosition = currentGame.StartingPosition;
+        var variant = startingPosition.IsChess960 ? " Chess960" : string.Empty;
+
+        if (startingPosition.ScharnaglNumber is { } startNumber)
+        {
+            variant += $" #{startNumber}";
+        }
+
+        grid.AddRow("[grey]Game[/]", $"[bold]{Escape(FormatSpeed(currentGame.Mode))}{variant} {Escape(FormatSpeed(currentGame.Speed))}[/]  [#d69e2e]{Escape(currentGame.TimeControl)}[/]");
+
+        if (startingPosition.IsChess960)
+        {
+            grid.AddRow("[grey]Start FEN[/]", Escape(startingPosition.Fen));
+        }
+
         grid.AddRow("[white]White[/]", Escape(FormatPlayer(currentGame.WhiteName, currentGame.WhiteTitle, currentGame.WhiteRating)));
         grid.AddRow("[grey]Black[/]", Escape(FormatPlayer(currentGame.BlackName, currentGame.BlackTitle, currentGame.BlackRating)));
         grid.AddRow("[grey]Last move[/]", $"[bold #d69e2e]{Escape(currentGame.LastMove)}[/]");

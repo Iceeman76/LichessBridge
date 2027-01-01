@@ -30,6 +30,13 @@ public sealed class WinBoardEngine : IChessEngine
     private readonly ILogger<WinBoardEngine> logger;
     private readonly IEngineTransport transport;
     private readonly SanMoveConverter moveConverter = new();
+    private WinBoardCastling? chess960Castling;
+    private ChessStartingPosition startingPosition = ChessStartingPosition.Standard;
+    private bool supportsSetBoard;
+    private bool supportsFischerRandom;
+
+    public bool SupportsChess960 => supportsSetBoard && supportsFischerRandom;
+
     private bool isStarted;
     private bool isStopped;
     private bool usesUserMoveCommand;
@@ -84,6 +91,24 @@ public sealed class WinBoardEngine : IChessEngine
         }
     }
 
+    public void ConfigureGame(ChessStartingPosition position)
+    {
+        EnsureRunning();
+
+        if (position.IsChess960 && SupportsChess960 is false)
+        {
+            throw new NotSupportedException("The WinBoard engine must advertise fischerandom and setboard for Chess960.");
+        }
+
+        if (isPositionInitialized && startingPosition.Equals(position) is false)
+        {
+            throw new InvalidDataException("The starting position changed after the game was initialized.");
+        }
+
+        startingPosition = position;
+        chess960Castling = position.IsChess960 ? new WinBoardCastling(position) : null;
+    }
+
     public async Task SetPositionAsync(IReadOnlyList<ChessMove> moves, int initialSeconds, int incrementSeconds, CancellationToken cancellationToken)
     {
         EnsureRunning();
@@ -111,17 +136,28 @@ public sealed class WinBoardEngine : IChessEngine
 
         await SendAsync("new", cancellationToken);
 
+        if (startingPosition.IsChess960)
+        {
+            await SendAsync("variant fischerandom", cancellationToken);
+        }
+
         if (options.Ponder)
         {
             await SendAsync("hard", cancellationToken);
         }
 
         await SendAsync("force", cancellationToken);
+
+        if (startingPosition.IsChess960)
+        {
+            await SendAsync($"setboard {startingPosition.Fen}", cancellationToken);
+        }
+
         await SendAsync($"level 0 {FormatBaseTime(initialSeconds)} {incrementSeconds}", cancellationToken);
 
-        foreach (var move in moves)
+        for (var index = 0; index < moves.Count; index++)
         {
-            await SendAsync(FormatMoveCommand(move), cancellationToken);
+            await SendAsync(FormatMoveCommand(moves[index], moves.Take(index)), cancellationToken);
         }
 
         currentPosition = [.. moves];
@@ -174,9 +210,9 @@ public sealed class WinBoardEngine : IChessEngine
         await SendAsync($"time {MillisecondsToCentiseconds(engineTime)}", cancellationToken);
         await SendAsync($"otim {MillisecondsToCentiseconds(clock.For(opponentColor))}", cancellationToken);
 
-        foreach (var pendingMove in pendingMoves)
+        for (var index = 0; index < pendingMoves.Count; index++)
         {
-            await SendAsync(FormatMoveCommand(pendingMove), cancellationToken);
+            await SendAsync(FormatMoveCommand(pendingMoves[index], currentPosition.Concat(pendingMoves.Take(index))), cancellationToken);
         }
 
         currentPosition = [.. currentPosition, .. pendingMoves];
@@ -329,6 +365,13 @@ public sealed class WinBoardEngine : IChessEngine
                     logger.LogInformation("Engine features: {Features}", line[8..]);
                 }
 
+                if (line.StartsWith("feature ", StringComparison.OrdinalIgnoreCase))
+                {
+                    supportsSetBoard |= HasFeature(line, "setboard", "1");
+                    var variants = line.Split(' ', StringSplitOptions.RemoveEmptyEntries).FirstOrDefault(token => token.StartsWith("variants=", StringComparison.OrdinalIgnoreCase));
+                    supportsFischerRandom |= variants?["variants=".Length..].Trim('"').Split(',').Contains("fischerandom", StringComparer.OrdinalIgnoreCase) is true;
+                }
+
                 if (HasFeature(line, "usermove", "1"))
                 {
                     usesUserMoveCommand = true;
@@ -404,7 +447,7 @@ public sealed class WinBoardEngine : IChessEngine
 
         try
         {
-            return isUci ? move : moveConverter.ConvertToUci(moveValue, currentPosition);
+            return isUci ? move : chess960Castling?.Parse(moveValue, currentPosition) ?? moveConverter.ConvertToUci(moveValue, currentPosition);
         }
         finally
         {
@@ -438,7 +481,12 @@ public sealed class WinBoardEngine : IChessEngine
 
     private static bool StartsWith(IReadOnlyList<ChessMove> position, IReadOnlyList<ChessMove> prefix) => prefix.Count <= position.Count && prefix.Select((move, index) => move == position[index]).All(matches => matches);
 
-    private string FormatMoveCommand(ChessMove move) => usesUserMoveCommand ? $"usermove {move.Value}" : move.Value;
+    private string FormatMoveCommand(ChessMove move, IEnumerable<ChessMove> history)
+    {
+        var notation = chess960Castling?.Format(move, history) ?? move.Value;
+
+        return usesUserMoveCommand ? $"usermove {notation}" : notation;
+    }
 
     private static bool HasFeature(string line, string name, string value) => line.Split(' ', StringSplitOptions.RemoveEmptyEntries).Contains($"{name}={value}", StringComparer.OrdinalIgnoreCase);
 

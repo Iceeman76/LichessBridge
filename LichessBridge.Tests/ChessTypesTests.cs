@@ -25,6 +25,16 @@ public sealed class ChessTypesTests
         }
     }
 
+    [TestCase("bbqnnrkr/pppppppp/8/8/8/8/PPPPPPPP/BBQNNRKR w HFhf - 0 1", 0)]
+    [TestCase("rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1", 518)]
+    [TestCase("rkrnnqbb/pppppppp/8/8/8/8/PPPPPPPP/RKRNNQBB w CAca - 0 1", 959)]
+    [TestCase("5kr1/pppppppp/8/8/8/8/PPPPPPPP/5KR1 b Gg - 0 1", null)]
+    [TestCase("bqbnrnkr/pppppppp/8/8/8/8/PPPPPPPP/BQBNRNKR w HEhe - 0 1", null)]
+    public void IdentifiesTheScharnaglNumberOfAnInitialPosition(string fen, int? number)
+    {
+        Assert.That(new ChessStartingPosition(fen, true).ScharnaglNumber, Is.EqualTo(number));
+    }
+
     [Test]
     public void SelectsClockForColor()
     {
